@@ -45,6 +45,21 @@
   .summary-grid .box b { display:block; font-size:12px; color:#888; margin-bottom:4px; font-weight:600; }
   .summary-grid .box span { font-size:20px; font-weight:700; color:#2f4f8f; }
   .notice { background:#fff8e8; border-radius:8px; padding:10px 14px; font-size:12.5px; color:#8a5a00; margin-top:10px; }
+  .rowlink { cursor:pointer; }
+  .rowlink:hover td { background:#f2f6ff; }
+  .wraptbl th, .wraptbl td { white-space:normal; word-break:break-word; vertical-align:top; }
+  .wraptbl th.nw, .wraptbl td.nw { white-space:nowrap; }
+  .agl { font-size:12px; font-weight:700; display:block; margin-bottom:4px; }
+  .agbar { background:#edf0f4; border-radius:6px; height:10px; }
+  .agbar div { background:#2f4f8f; border-radius:6px; height:10px; }
+  details.msel { border:1px solid #d5d9e0; border-radius:7px; background:#fff; padding:8px 10px; font-size:13px; min-width:170px; }
+  details.msel summary { cursor:pointer; list-style:none; }
+  details.msel summary::-webkit-details-marker { display:none; }
+  details.msel summary::after { content:'▾'; float:right; margin-left:10px; color:#888; }
+  details.msel .opts { margin-top:8px; display:flex; flex-direction:column; gap:6px; max-height:260px; overflow:auto; min-width:220px; }
+  details.msel .opts label { display:flex; align-items:center; gap:6px; margin:0; font-weight:400; cursor:pointer; }
+  details.msel .opts input { width:auto; }
+  details.msel .cnt { color:#888; font-size:11.5px; margin-left:auto; }
 </style>
 </head>
 <body>
@@ -196,6 +211,18 @@ const _readCache = new Map();   // path -> { data, missing, at }
 const READ_TTL_MS = 15000;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 function encPath(p) { return String(p).split('/').map(encodeURIComponent).join('/'); }
+// 캐시 수명: 최근 두 달 파일은 15초, 그보다 오래된 달은 2분(거의 안 바뀜). 직접 지정(maxAgeMs)도 가능.
+// 화면에 보이는 값에만 영향을 주며, 저장은 항상 최신 파일을 다시 읽고 하므로 오래된 캐시 때문에 데이터가 덮이지는 않는다.
+function ttlFor(path, opts) {
+  if (opts && opts.maxAgeMs != null) return opts.maxAgeMs;
+  const m = String(path).match(/(\d{4})-(\d{2})\.json$/);
+  if (m) {
+    const now = new Date();
+    const age = (now.getFullYear() * 12 + now.getMonth()) - (Number(m[1]) * 12 + Number(m[2]) - 1);
+    return age >= 2 ? 120000 : READ_TTL_MS;
+  }
+  return READ_TTL_MS;
+}
 function invalidateRead(path) { if (path) _readCache.delete(path); else _readCache.clear(); }
 const cloneJSON = (v) => (v === null || v === undefined) ? v : JSON.parse(JSON.stringify(v));
 
@@ -220,7 +247,7 @@ async function readJSONStatus(path, opts = {}) {
   const token = getToken();
   if (!token) return { ok: false, missing: false, data: null, error: 'NO_TOKEN' };
   const hit = _readCache.get(path);
-  if (!opts.fresh && hit && Date.now() - hit.at < READ_TTL_MS) return { ok: true, missing: hit.missing, data: cloneJSON(hit.data) };
+  if (!opts.fresh && hit && Date.now() - hit.at < ttlFor(path, opts)) return { ok: true, missing: hit.missing, data: cloneJSON(hit.data) };
   let res;
   try {
     res = await fetch(`${GH_API}/contents/${encPath(path)}?ref=${GH_BRANCH}`, {
@@ -345,7 +372,7 @@ async function loadCollectionChecked(coll, monthFilter = null) {
   if (!idxR.ok) return { records: [], failed: true, error: idxR.error };
   let months = Array.from(new Set((Array.isArray(idxR.data) ? idxR.data : []).filter(ym => YM_RE.test(String(ym))))).sort();
   if (monthFilter) months = months.filter(monthFilter);
-  const results = await mapLimit(months, 8, ym => readJSONStatus(coll.monthPath(ym)));
+  const results = await mapLimit(months, 12, ym => readJSONStatus(coll.monthPath(ym)));
   let failed = false, error = null;
   const all = [];
   results.forEach(r => { if (!r.ok) { failed = true; error = error || r.error; } else if (Array.isArray(r.data)) all.push(...r.data); });
@@ -353,6 +380,9 @@ async function loadCollectionChecked(coll, monthFilter = null) {
 }
 
 async function addMonthToIndex(coll, ym) {
+  // 색인은 늘기만 하므로, 이미 들어 있다고 확인되면(10분 이내 캐시도 허용) 다시 읽거나 쓸 필요가 없다.
+  const known = await readJSONStatus(coll.indexPath, { maxAgeMs: 600000 });
+  if (known.ok && Array.isArray(known.data) && known.data.includes(ym)) return { ok: true, unchanged: true };
   return mutateJSONFile(coll.indexPath, (idx) => {
     const arr = Array.isArray(idx) ? idx : [];
     if (arr.includes(ym)) return undefined;
@@ -360,25 +390,62 @@ async function addMonthToIndex(coll, ym) {
   }, `${coll.label} 색인 추가: ${ym}`, { fallback: [] });
 }
 
+const sameValue = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+
+// 3자 병합: orig(수정창을 열 때의 내용)와 비교해 "내가 실제로 바꾼 항목"만 cur(지금 저장소에 있는 최신 내용)에 반영한다.
+// 그래서 그 사이 다른 사람이 같은 기록의 다른 항목(예: 구급차)을 바꿨어도 되돌려지지 않는다.
+// 같은 항목을 동시에 바꾼 경우에만 나중에 저장한 사람의 값이 남는다.
+function mergeFields(orig, mine, cur) {
+  const out = { ...cur };
+  const keys = new Set([...Object.keys(orig || {}), ...Object.keys(mine || {})]);
+  for (const k of keys) {
+    if (k === 'photos') { out.photos = Array.from(new Set([...(cur.photos || []), ...(mine.photos || [])])); continue; }   // 사진은 합치기만 한다
+    if (k === 'editedBy' || k === 'editedAt') { out[k] = mine[k]; continue; }
+    if (!sameValue(mine[k], orig ? orig[k] : undefined)) { if (mine[k] === undefined) delete out[k]; else out[k] = mine[k]; }
+  }
+  return out;
+}
+
+// 수정창을 열 때 쓸 "지금 이 순간의" 기록을 저장소에서 다시 읽는다 (화면 목록은 오래됐을 수 있다). 못 읽으면 목록의 것을 쓴다.
+async function getFreshRecord(coll, rec) {
+  try {
+    const r = await readJSONStatus(coll.monthPath(coll.monthOf(rec)), { maxAgeMs: 5000 });   // 방금(5초 이내) 읽은 것이면 재사용
+    if (r.ok && Array.isArray(r.data)) { const f = r.data.find(x => x && x.id === rec.id); if (f) return f; }
+  } catch (e) { /* 목록의 값을 그대로 쓴다 */ }
+  return rec;
+}
+
 // 새 기록 저장 또는 수정(prevRec가 있으면 수정). 날짜를 바꿔 월이 달라지면 옛 월 파일에서도 빼준다.
+// 수정은 항상 "저장 직전의 최신 기록"에 내가 바꾼 항목만 병합한다.
 async function saveRecord(coll, rec, prevRec = null) {
   const newYm = coll.monthOf(rec);
   if (!YM_RE.test(newYm)) return { ok: false, error: '날짜 형식이 올바르지 않습니다. 날짜를 다시 선택해주세요.' };
+  const GONE = '이 기록은 다른 사람이 이미 삭제했거나 날짜를 바꿔 옮겼습니다. 화면을 새로고침한 뒤 확인해주세요.';
+  const oldYm = prevRec ? coll.monthOf(prevRec) : null;
+  let base = null;   // 월을 옮기는 수정일 때, 옛 달 파일에 있는 최신 원본
+  if (prevRec && oldYm !== newYm) {
+    const r0 = await readJSONStatus(coll.monthPath(oldYm), { fresh: true });
+    if (!r0.ok) return { ok: false, error: describeReadError(r0.error) };
+    base = (Array.isArray(r0.data) ? r0.data : []).find(x => x && x.id === rec.id) || null;
+    if (!base) return { ok: false, error: GONE };
+  }
   let r = await addMonthToIndex(coll, newYm);
   if (!r.ok) return r;
+  let finalRec = rec;
   r = await mutateJSONFile(coll.monthPath(newYm), (list) => {
     const arr = Array.isArray(list) ? list : [];
     const i = arr.findIndex(x => x && x.id === rec.id);
-    if (i >= 0) { const c = arr.slice(); c[i] = rec; return c; }
-    return [...arr, rec];
+    if (!prevRec) { finalRec = rec; if (i >= 0) { const c = arr.slice(); c[i] = rec; return c; } return [...arr, rec]; }   // 새 기록
+    if (i >= 0) { finalRec = mergeFields(prevRec, rec, arr[i]); const c = arr.slice(); c[i] = finalRec; return c; }       // 같은 달 수정
+    if (base) { finalRec = mergeFields(prevRec, rec, base); return [...arr, finalRec]; }                                    // 다른 달에서 옮겨 옴
+    throw abortWith(GONE);
   }, `${coll.label} ${prevRec ? '수정' : '등록'}: ${rec.id}`, { fallback: [] });
   if (!r.ok) return r;
-  const oldYm = prevRec ? coll.monthOf(prevRec) : null;
   if (oldYm && oldYm !== newYm && YM_RE.test(oldYm)) {
     const r2 = await mutateJSONFile(coll.monthPath(oldYm), (list) => (Array.isArray(list) ? list : []).filter(x => !(x && x.id === rec.id)), `${coll.label} 월 이동 정리: ${rec.id}`, { fallback: [] });
-    if (!r2.ok) return { ok: true, partial: true };   // 새 월에는 저장됨. 옛 월의 사본은 화면에서 id로 중복 제거되어 보이지 않는다.
+    if (!r2.ok) return { ok: true, partial: true, record: finalRec };   // 새 월에는 저장됨. 옛 월의 사본은 화면에서 id로 중복 제거되어 보이지 않는다.
   }
-  return { ok: true };
+  return { ok: true, record: finalRec };
 }
 
 async function deleteRecord(coll, rec) {
@@ -898,6 +965,7 @@ function goTab(tab) {
 // ============================================================
 async function renderEvents(content, offset = 0, presetEvents = null) {
   const EVENTS_PAGE_SIZE = 20;
+  if (!presetEvents) content.innerHTML = '<div class="card empty">불러오는 중...</div>';
   // presetEvents: 방금 이 브라우저에서 직접 쓴 데이터가 있으면 그걸 바로 쓰고,
   // GitHub의 읽기 캐시(raw.githubusercontent.com)가 갱신될 때까지 기다리지 않는다.
   let events, loadFailed = false, loadError = null;
@@ -918,6 +986,7 @@ async function renderEvents(content, offset = 0, presetEvents = null) {
 
   content.innerHTML = `
     <div style="display:flex; justify-content:flex-end; margin-bottom:10px;">
+      <button class="ghost" id="refreshBtn" style="margin-right:8px;">새로고침</button>
       ${canManageEvents() ? '<button class="primary" id="addEventBtn">일일재해등록</button>' : ''}
     </div>
     <div class="card">
@@ -953,12 +1022,17 @@ async function renderEvents(content, offset = 0, presetEvents = null) {
     </div>`;
 
   wireReload(content);
+  byId('refreshBtn').onclick = () => { invalidateRead(); renderEvents(content, offset); };
   if (canManageEvents()) document.getElementById('addEventBtn').onclick = () => openAddEventModal(content, events);
   content.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => openEventDetail(el.dataset.open, content, false, offset)));
-  content.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', (e) => {
+  content.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', async (e) => {
     e.stopPropagation();
-    const ev = events.find(x => x.id === el.dataset.edit);
-    if (ev) openAddEventModal(content, events, ev, offset);
+    const base = events.find(x => x.id === el.dataset.edit);
+    if (!base) return;
+    el.disabled = true;
+    const fresh = await getFreshRecord(EVENTS_COLL, base);   // 목록은 오래됐을 수 있으니 수정창은 지금 이 순간의 기록으로 연다
+    el.disabled = false;
+    openAddEventModal(content, events, fresh, offset);
   }));
   content.querySelectorAll('[data-view-anon]').forEach(el => el.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -974,7 +1048,7 @@ async function renderEvents(content, offset = 0, presetEvents = null) {
     let res = { ok: true };
     if (target) res = await deleteRecord(EVENTS_COLL, target);
     if (!res.ok) { btn.disabled = false; btn.textContent = '삭제'; return alert('삭제 실패: ' + res.error); }
-    renderEvents(content, offset);   // 방금 바뀐 파일은 캐시에 반영되어 있어 다시 불러와도 빠르다
+    renderEvents(content, offset, events.filter(e => e.id !== id));
   }));
   const prevBtn = document.getElementById('prevPageBtn');
   const nextBtn = document.getElementById('nextPageBtn');
@@ -1077,6 +1151,16 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
     if (this.value === '미분류') typeCustomInput.focus();
   });
   if (isEdit) typeSelect.dataset.touched = '1'; // 기존 값이 있으면 자동추정으로 덮어쓰지 않음
+  // 수정창을 연 순간의 입력값을 기억해 두었다가, 저장할 때 "내가 실제로 바꾼 항목"만 골라 보낸다.
+  const readEventForm = () => ({
+    accidentAt: bg.querySelector('#e_at').value, victimName: bg.querySelector('#e_victim').value.trim(), department: bg.querySelector('#e_dept').value.trim(),
+    workerTypes: Array.from(bg.querySelectorAll('.e_worker:checked')).map(el => el.value), location: bg.querySelector('#e_place').value.trim(),
+    content: bg.querySelector('#e_content').value.trim(),
+    accidentType: typeSelect.value === '미분류' ? (typeCustomInput.value.trim() || '미분류') : typeSelect.value,
+    status: bg.querySelector('#e_status').value, ambulance: ambUse.checked ? '이용' : '미이용', hospital: bg.querySelector('#e_hospital').value.trim(),
+    victimInvestigation: bg.querySelector('#e_victimInv').value.trim(), siteInvestigation: bg.querySelector('#e_siteInv').value.trim()
+  });
+  const initialEventForm = readEventForm();
 
   bg.querySelector('#e_cancel').onclick = () => bg.remove();
   bg.querySelector('#e_close_x').onclick = () => bg.remove();
@@ -1099,7 +1183,7 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
     const siteInvestigation = bg.querySelector('#e_siteInv').value.trim();
     const saveBtn = bg.querySelector('#e_save');
     saveBtn.disabled = true; saveBtn.textContent = '저장 중...';
-    const savedEvent = {
+    const formEvent = {
       id: isEdit ? ev.id : genId('EV'), accidentAt, date: accidentAt.slice(0, 10),
       victimName, department, workerTypes, location, content: contentText, accidentType, status, ambulance, hospital,
       victimInvestigation, siteInvestigation,
@@ -1109,11 +1193,22 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
       ...(isEdit ? { editedBy: session.name, editedAt: new Date().toISOString() } : {})
     };
 
-    // 화면에 떠 있던(오래됐을 수 있는) 목록으로 파일을 덮어쓰지 않고, 저장 직전에 최신 파일을 다시 읽어 이 기록만 반영한다.
+    // 수정이면: 수정창을 연 뒤 "내가 실제로 바꾼 항목"만 골라 보낸다. 나머지는 저장소의 최신 값이 그대로 유지된다.
+    let savedEvent = formEvent;
+    if (isEdit) {
+      const nowForm = readEventForm();
+      const changes = {};
+      for (const k of Object.keys(nowForm)) if (!sameValue(nowForm[k], initialEventForm[k])) changes[k] = nowForm[k];
+      savedEvent = { ...ev, ...changes, editedBy: session.name, editedAt: new Date().toISOString() };
+      if (changes.accidentAt) savedEvent.date = changes.accidentAt.slice(0, 10);
+    }
+    // 화면에 떠 있던(오래됐을 수 있는) 목록으로 파일을 덮어쓰지 않고, 저장 직전에 최신 파일을 다시 읽어 바뀐 항목만 반영한다.
     const res = await saveRecord(EVENTS_COLL, savedEvent, isEdit ? ev : null);
     if (!res.ok) { saveBtn.disabled = false; saveBtn.textContent = '저장'; return alert('저장 실패: ' + res.error); }
     bg.remove();
-    renderEvents(listEl, isEdit ? returnOffset : 0);
+    const savedRec = res.record || savedEvent;
+    const nextList = isEdit ? currentEvents.map(e => e.id === savedRec.id ? savedRec : e) : [...currentEvents, savedRec];
+    renderEvents(listEl, isEdit ? returnOffset : 0, nextList);
   };
 }
 
@@ -1205,7 +1300,7 @@ async function openEventDetail(id, content, anonymize = false, returnOffset = 0)
   bg.querySelector('#e_close').onclick = () => { bg.remove(); renderEvents(content, returnOffset, events); };
   bg.querySelector('#e_detail_close_x').onclick = () => { bg.remove(); renderEvents(content, returnOffset, events); };
   const editBtn = bg.querySelector('#e_edit');
-  if (editBtn) editBtn.onclick = () => { bg.remove(); openAddEventModal(content, events, ev, returnOffset); };
+  if (editBtn) editBtn.onclick = async () => { const fresh = await getFreshRecord(EVENTS_COLL, ev); bg.remove(); openAddEventModal(content, events, fresh, returnOffset); };
 }
 
 // ============================================================
@@ -1259,6 +1354,7 @@ async function ocrExtractStopNumber(dataUrl) {
 
 async function renderStops(content, offset = 0, presetStops = null) {
   const STOPS_PAGE_SIZE = 20;
+  if (!presetStops) content.innerHTML = '<div class="card empty">불러오는 중...</div>';
   let stops, loadFailed = false, loadError = null;
   if (presetStops) {
     stops = presetStops;
@@ -1276,6 +1372,7 @@ async function renderStops(content, offset = 0, presetStops = null) {
 
   content.innerHTML = `
     <div style="display:flex; justify-content:flex-end; margin-bottom:10px;">
+      <button class="ghost" id="refreshBtn" style="margin-right:8px;">새로고침</button>
       ${canManageEvents() ? '<button class="primary" id="addStopBtn">작업중지등록</button>' : ''}
     </div>
     <div class="card">
@@ -1307,12 +1404,17 @@ async function renderStops(content, offset = 0, presetStops = null) {
     </div>`;
 
   wireReload(content);
+  byId('refreshBtn').onclick = () => { invalidateRead(); renderStops(content, offset); };
   if (canManageEvents()) document.getElementById('addStopBtn').onclick = () => openAddStopModal(content, stops);
   content.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', () => openStopDetail(el.dataset.open, content, offset)));
-  content.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', (e) => {
+  content.querySelectorAll('[data-edit]').forEach(el => el.addEventListener('click', async (e) => {
     e.stopPropagation();
-    const s = stops.find(x => x.id === el.dataset.edit);
-    if (s) openAddStopModal(content, stops, s, offset);
+    const base = stops.find(x => x.id === el.dataset.edit);
+    if (!base) return;
+    el.disabled = true;
+    const fresh = await getFreshRecord(STOPS_COLL, base);
+    el.disabled = false;
+    openAddStopModal(content, stops, fresh, offset);
   }));
   content.querySelectorAll('[data-del]').forEach(el => el.addEventListener('click', async (ev2) => {
     if (!requireToken()) return;
@@ -1324,7 +1426,7 @@ async function renderStops(content, offset = 0, presetStops = null) {
     let res = { ok: true };
     if (target) res = await deleteRecord(STOPS_COLL, target);
     if (!res.ok) { btn.disabled = false; btn.textContent = '삭제'; return alert('삭제 실패: ' + res.error); }
-    renderStops(content, offset);
+    renderStops(content, offset, stops.filter(s => s.id !== id));
   }));
   const prevBtn = document.getElementById('prevPageBtn');
   const nextBtn = document.getElementById('nextPageBtn');
@@ -1368,6 +1470,12 @@ function openAddStopModal(listEl, currentStops, existingStop = null, returnOffse
   document.body.appendChild(bg);
   bg.querySelectorAll('input:not([type=checkbox]):not([type=file])').forEach(i => { if (!(i.maxLength > 0)) i.maxLength = 300; });
   bg.querySelectorAll('textarea').forEach(t => { t.maxLength = 4000; });
+
+  const readStopForm = () => ({
+    stoppedAt: bg.querySelector('#s_at').value, location: bg.querySelector('#s_place').value.trim(),
+    stopNumber: bg.querySelector('#s_number').value.trim(), content: bg.querySelector('#s_content').value.trim()
+  });
+  const initialStopForm = readStopForm();   // 수정창을 연 순간의 값 (저장 때 "바꾼 항목"만 골라내는 기준)
 
   // 이미 저장된(수정 화면) 사진들 + 이번에 새로 추가한 사진들을 함께 관리한다.
   const existingPhotos = (s.photos || []).map((path, i) => ({ kind: 'existing', path, label: `기존 사진 ${i + 1}` }));
@@ -1451,7 +1559,7 @@ function openAddStopModal(listEl, currentStops, existingStop = null, returnOffse
       photoPaths.push(path);
     }
 
-    const savedStop = {
+    const formStop = {
       id: stopId, stoppedAt, date: stoppedAt.slice(0, 10),
       location, stopNumber, content: contentText, photos: photoPaths,
       regId: isEdit ? s.regId : session.empId,
@@ -1459,10 +1567,20 @@ function openAddStopModal(listEl, currentStops, existingStop = null, returnOffse
       regAt: isEdit ? s.regAt : new Date().toISOString(),
       ...(isEdit ? { editedBy: session.name, editedAt: new Date().toISOString() } : {})
     };
+    let savedStop = formStop;
+    if (isEdit) {
+      const nowForm = readStopForm();
+      const changes = {};
+      for (const k of Object.keys(nowForm)) if (!sameValue(nowForm[k], initialStopForm[k])) changes[k] = nowForm[k];
+      savedStop = { ...s, ...changes, photos: photoPaths, editedBy: session.name, editedAt: new Date().toISOString() };
+      if (changes.stoppedAt) savedStop.date = changes.stoppedAt.slice(0, 10);
+    }
     const res = await saveRecord(STOPS_COLL, savedStop, isEdit ? s : null);
     if (!res.ok) { saveBtn.disabled = false; saveBtn.textContent = '저장'; return alert('저장 실패: ' + res.error); }
     bg.remove();
-    renderStops(listEl, isEdit ? returnOffset : 0);
+    const savedRec = res.record || savedStop;
+    const nextStops = isEdit ? currentStops.map(x => x.id === savedRec.id ? savedRec : x) : [...currentStops, savedRec];
+    renderStops(listEl, isEdit ? returnOffset : 0, nextStops);
   };
 }
 
@@ -1506,7 +1624,7 @@ async function openStopDetail(id, content, returnOffset = 0) {
   bg.querySelector('#s_close').onclick = () => { bg.remove(); renderStops(content, returnOffset); };
   bg.querySelector('#s_detail_close_x').onclick = () => { bg.remove(); renderStops(content, returnOffset); };
   const editBtn = bg.querySelector('#s_edit');
-  if (editBtn) editBtn.onclick = () => { bg.remove(); openAddStopModal(content, stops, s, returnOffset); };
+  if (editBtn) editBtn.onclick = async () => { const fresh = await getFreshRecord(STOPS_COLL, s); bg.remove(); openAddStopModal(content, stops, fresh, returnOffset); };
 }
 
 // ============================================================
@@ -1514,6 +1632,7 @@ async function openStopDetail(id, content, returnOffset = 0) {
 // ============================================================
 async function renderParticipation(content, filters = null) {
   const f = filters || { from: '', to: '', dept: '', type: '', amb: '', worker: '' };
+  content.innerHTML = '<div class="card empty">불러오는 중...</div>';
   const loaded = (f.from || f.to) ? await loadEventsInRangeChecked(f.from, f.to) : await loadAllEventsChecked();
   const events = loaded.events;
   const evType = ev => ev.accidentType || guessAccidentType(ev.content) || '미분류';
@@ -1567,19 +1686,19 @@ async function renderParticipation(content, filters = null) {
       </div>
       <div id="pList" style="margin-top:14px;">
         ${filtered.length === 0 ? '<div class="empty">조건에 맞는 재해가 없습니다.</div>' : `
-        <table>
-          <tr><th>일시</th><th>재해자</th><th>소속부서</th><th>노동자 구분</th><th>장소</th><th>재해 유형</th><th>구급차</th></tr>
+        <div style="overflow-x:auto;"><table class="wraptbl">
+          <tr><th class="nw">일시</th><th>재해자</th><th>소속부서</th><th>노동자 구분</th><th>장소</th><th>재해 유형</th><th class="nw">구급차</th></tr>
           ${filtered.slice(0, 300).map(ev => `
-            <tr class="link" data-open="${esc(ev.id)}">
-              <td>${esc(fmtAccidentAt(ev.accidentAt) || ev.date || '')}</td>
+            <tr class="rowlink" data-open="${esc(ev.id)}">
+              <td class="nw">${esc(fmtAccidentAt(ev.accidentAt) || ev.date || '')}</td>
               <td>${esc(ev.victimName || ev.name)}</td>
               <td>${esc(ev.department)}</td>
               <td>${(ev.workerTypes && ev.workerTypes.length) ? esc(ev.workerTypes.join(', ')) : '-'}</td>
               <td>${esc(ev.location)}</td>
               <td>${esc(evType(ev))}</td>
-              <td>${ev.ambulance ? esc(ev.ambulance) : '-'}</td>
+              <td class="nw">${ev.ambulance ? esc(ev.ambulance) : '-'}</td>
             </tr>`).join('')}
-        </table>
+        </table></div>
         ${filtered.length > 300 ? `<div class="empty">검색 결과가 많아 최근 300건만 표시합니다. 조건을 더 좁혀보세요.</div>` : ''}`}
       </div>
     </div>`;
@@ -1600,182 +1719,300 @@ async function renderParticipation(content, filters = null) {
 // ============================================================
 // 유형별 재해 집계
 // ============================================================
+// ============================================================
+// 유형별 재해 집계 도우미
+// ============================================================
+const aggTypeOf = (e) => e.accidentType || guessAccidentType(e.content) || '미분류';
+const aggNorm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+const aggDate = (e) => e.date || (e.accidentAt ? String(e.accidentAt).slice(0, 10) : '');
+const aggAmb = (e) => e.ambulance === '이용' ? '이용' : (e.ambulance === '미이용' ? '미이용' : '미기재');
+
+// 집계 기준(행/열)으로 고를 수 있는 항목들. get(e)는 그 기록이 속하는 칸 이름(들)을 돌려준다.
+const AGG_DIMS = {
+  type:   { label: '재해 유형',   get: e => [aggTypeOf(e)] },
+  month:  { label: '월',          get: e => [aggDate(e).slice(0, 7) || '날짜없음'], asc: true },
+  year:   { label: '연도',        get: e => [aggDate(e).slice(0, 4) || '날짜없음'], asc: true },
+  worker: { label: '노동자 구분', get: e => (Array.isArray(e.workerTypes) && e.workerTypes.length) ? e.workerTypes : ['미기재'] },
+  dept:   { label: '소속부서',    get: e => [aggNorm(e.department) || '미기재'], limit: 50 },
+  amb:    { label: '구급차 이용', get: e => [aggAmb(e)] },
+  place:  { label: '재해 장소',   get: e => [aggNorm(e.location) || '미기재'], limit: 50 },
+};
+const AGG_ROW_DIMS = ['type', 'month', 'year', 'worker', 'dept', 'amb', 'place'];
+const AGG_COL_DIMS = ['type', 'month', 'year', 'worker', 'amb'];
+
+// dateFrom~dateTo 사이의 모든 "YYYY-MM" (해당 월에 재해가 0건이어도 표에 0으로 나오게)
+function buildMonthRange(dateFrom, dateTo) {
+  const months = [];
+  let [y, m] = String(dateFrom).split('-').map(Number);
+  const [ey, em] = String(dateTo).split('-').map(Number);
+  if (!y || !m || !ey || !em) return months;
+  while ((y < ey || (y === ey && m <= em)) && months.length < 600) {
+    months.push(`${y}-${String(m).padStart(2, '0')}`);
+    m++; if (m > 12) { m = 1; y++; }
+  }
+  return months;
+}
+
+// 조건에 맞는 기록만 남긴다. 아무것도 고르지 않은 조건은 "전체"를 뜻한다.
+function aggFilterEvents(events, f) {
+  return events.filter(e => {
+    if (f.types.length && !f.types.includes(aggTypeOf(e))) return false;
+    if (f.workers.length && !f.workers.some(w => (e.workerTypes || []).includes(w))) return false;
+    if (f.dept && !aggNorm(e.department).includes(f.dept)) return false;
+    if (f.amb && aggAmb(e) !== f.amb) return false;
+    return true;
+  });
+}
+
+function describeAggCond(st) {
+  const parts = [`기간 ${st.from} ~ ${st.to}`];
+  if (st.types.length) parts.push(`재해 유형: ${st.types.join(', ')}`);
+  if (st.workers.length) parts.push(`노동자 구분: ${st.workers.join(', ')}`);
+  if (st.dept) parts.push(`소속부서 포함: ${st.dept}`);
+  if (st.amb) parts.push(`구급차: ${st.amb}`);
+  return parts.join(' · ');
+}
+
+// 행×열 집계표. 노동자 구분처럼 한 기록이 여러 칸에 속할 수 있는 항목은 각 칸에 모두 센다(합계는 중복 없이 기록 수 기준).
+function buildPivot(events, rowKey, colKey) {
+  const R = AGG_DIMS[rowKey], C = colKey ? AGG_DIMS[colKey] : null;
+  const rowTot = new Map(), colTot = new Map(), cell = new Map();
+  for (const e of events) {
+    const rv = Array.from(new Set(R.get(e))), cv = C ? Array.from(new Set(C.get(e))) : ['건수'];
+    rv.forEach(r => rowTot.set(r, (rowTot.get(r) || 0) + 1));
+    cv.forEach(c => colTot.set(c, (colTot.get(c) || 0) + 1));
+    rv.forEach(r => cv.forEach(c => { const k = r + '\u0000' + c; cell.set(k, (cell.get(k) || 0) + 1); }));
+  }
+  const sorter = (dim, tot) => (a, b) => (dim && dim.asc) ? String(a).localeCompare(String(b)) : ((tot.get(b) - tot.get(a)) || String(a).localeCompare(String(b), 'ko'));
+  const allRows = Array.from(rowTot.keys()).sort(sorter(R, rowTot));
+  const cols = C ? Array.from(colTot.keys()).sort(sorter(C, colTot)) : ['건수'];
+  const rows = (R.limit && allRows.length > R.limit) ? allRows.slice(0, R.limit) : allRows;
+  return { rowKey, colKey: colKey || '', rows, allRows, cols, cell, rowTot, colTot, total: events.length, hiddenRows: allRows.length - rows.length };
+}
+
+// 화면/엑셀에서 같이 쓰는 집계 묶음(조건이 이미 적용된 기록 기준)
+function aggBuildData(events, st) {
+  const typeMap = new Map();
+  events.forEach(e => { const t = aggTypeOf(e); typeMap.set(t, (typeMap.get(t) || 0) + 1); });
+  const types = Array.from(typeMap.entries()).map(([status, count]) => ({ status, count })).sort((a, b) => b.count - a.count);
+  const typeList = types.map(t => t.status);
+  const workerCounts = WORKER_TYPES.map(w => ({ worker: w, count: events.filter(e => (e.workerTypes || []).includes(w)).length }));
+  // 월별 표는 "실제 기록이 있는 첫 달 ~ 마지막 달" 범위만 만든다(기간을 '전체'로 잡아도 빈 달이 수백 줄 생기지 않게).
+  const dates = events.map(aggDate).filter(Boolean).sort();
+  const lo = dates.length ? (dates[0] > st.from ? dates[0] : st.from) : st.from;
+  const hi = dates.length ? (dates[dates.length - 1] < st.to ? dates[dates.length - 1] : st.to) : st.to;
+  const months = dates.length ? buildMonthRange(lo, hi) : [];
+  const monthlyMatrix = months.map(month => {
+    const rowEvents = events.filter(e => aggDate(e).slice(0, 7) === month);
+    const counts = {};
+    typeList.forEach(t => { counts[t] = 0; });
+    rowEvents.forEach(e => { const t = aggTypeOf(e); counts[t] = (counts[t] || 0) + 1; });
+    return { month, counts, total: rowEvents.length };
+  });
+  return {
+    dateFrom: st.from, dateTo: st.to, events, types, typeList, months, monthlyMatrix, workerCounts,
+    total: events.length, ambCount: events.filter(e => e.ambulance === '이용').length,
+    pivot: buildPivot(events, st.rowKey, st.colKey), cond: describeAggCond(st)
+  };
+}
+
+function pivotHtml(pv) {
+  const R = AGG_DIMS[pv.rowKey], C = pv.colKey ? AGG_DIMS[pv.colKey] : null;
+  if (!pv.total) return '<div class="empty">조건에 맞는 재해가 없습니다.</div>';
+  const cellOf = (r, c) => pv.cell.get(r + '\u0000' + c) || 0;
+  let html = '<div style="overflow-x:auto;"><table class="wraptbl" style="min-width:420px;">';
+  if (!C) {
+    const max = Math.max(...pv.rows.map(r => pv.rowTot.get(r)), 1);
+    html += `<tr><th>${esc(R.label)}</th><th class="nw">건수</th><th class="nw">비율(%)</th><th style="width:36%;"></th></tr>`;
+    pv.rows.forEach(r => {
+      const n = pv.rowTot.get(r);
+      html += `<tr><td>${esc(r)}</td><td class="nw" style="font-weight:700;">${n}</td><td class="nw">${(n / pv.total * 100).toFixed(1)}</td><td><div class="agbar"><div style="width:${Math.max(n / max * 100, 3)}%;"></div></div></td></tr>`;
+    });
+    html += `<tr style="font-weight:700; background:#f7f9fc;"><td>합계</td><td class="nw">${pv.total}</td><td class="nw">100</td><td></td></tr>`;
+  } else {
+    html += `<tr><th>${esc(R.label)}</th>${pv.cols.map(c => `<th class="nw">${esc(c)}</th>`).join('')}<th class="nw">합계</th></tr>`;
+    pv.rows.forEach(r => {
+      html += `<tr><td>${esc(r)}</td>${pv.cols.map(c => { const n = cellOf(r, c); return `<td class="nw" style="text-align:center;${n ? '' : ' color:#bbb;'}">${n || '-'}</td>`; }).join('')}<td class="nw" style="text-align:center; font-weight:700;">${pv.rowTot.get(r)}</td></tr>`;
+    });
+    html += `<tr style="font-weight:700; background:#f7f9fc;"><td>합계</td>${pv.cols.map(c => `<td class="nw" style="text-align:center;">${pv.colTot.get(c) || 0}</td>`).join('')}<td class="nw" style="text-align:center;">${pv.total}</td></tr>`;
+  }
+  html += '</table></div>';
+  if (pv.hiddenRows) html += `<div style="font-size:12px; color:#888; margin-top:6px;">항목이 많아 상위 ${pv.rows.length}개만 표시했습니다. 나머지 ${pv.hiddenRows}개는 엑셀 출력에서 모두 볼 수 있습니다.</div>`;
+  if (pv.rowKey === 'worker' || pv.colKey === 'worker') html += '<div style="font-size:12px; color:#888; margin-top:6px;">노동자 구분을 여러 개 체크한 기록은 각 구분에 모두 집계되므로, 구분별 건수의 합이 총 건수보다 클 수 있습니다.</div>';
+  return html;
+}
+
 async function renderAggregate(content) {
-  const today = localDateStr();
-  const monthAgo = localDateStr(new Date(Date.now() - 180 * 86400000));
+  const st = { from: localDateStr(new Date(Date.now() - 180 * 86400000)), to: localDateStr(), types: [], workers: [], dept: '', amb: '', rowKey: 'type', colKey: '' };
+  let loaded = { events: [], failed: false, error: null };
+  let lastData = null, reloadSeq = 0;
+  const rowOpts = AGG_ROW_DIMS.map(k => `<option value="${k}">${esc(AGG_DIMS[k].label)}</option>`).join('');
+  const colOpts = '<option value="">나누지 않음</option>' + AGG_COL_DIMS.map(k => `<option value="${k}">${esc(AGG_DIMS[k].label)}</option>`).join('');
   content.innerHTML = `
     <div class="card">
       <div style="font-weight:700; font-size:15px;">기간 전체 집계</div>
-      <div style="font-size:12.5px; color:#888; margin-bottom:14px;">기간을 지정하면, 그 기간에 등록된 재해를 재해 유형(사고 형태)별·월별로 집계합니다. 반복되는 사고 유형을 파악해 예방 대책에 활용하세요.</div>
-      <div class="row-flex" style="flex-wrap:wrap;">
-        <div><label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">시작일</label><input type="date" id="agFrom" value="${monthAgo}" /></div>
-        <div><label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">종료일</label><input type="date" id="agTo" value="${today}" /></div>
+      <div style="font-size:12.5px; color:#888; margin-bottom:14px;">기간을 정하고, 보고 싶은 조건과 집계 기준을 골라보세요. 고르는 즉시 아래 결과가 바뀝니다. (조건을 고르지 않으면 전체)</div>
+      <div class="row-flex" style="flex-wrap:wrap; align-items:flex-end; gap:10px;">
+        <div><label class="agl">시작일</label><input type="date" id="agFrom" value="${esc(st.from)}" /></div>
+        <div><label class="agl">종료일</label><input type="date" id="agTo" value="${esc(st.to)}" /></div>
+        <div class="row-flex" style="flex-wrap:wrap; gap:6px;">
+          <button class="ghost icon" data-range="thisMonth">이번 달</button><button class="ghost icon" data-range="lastMonth">지난 달</button>
+          <button class="ghost icon" data-range="thisYear">올해</button><button class="ghost icon" data-range="lastYear">작년</button><button class="ghost icon" data-range="all">전체</button>
+        </div>
       </div>
-      <div class="row-flex" style="margin-top:14px;">
-        <button class="primary" id="agRunBtn">전체 집계 조회</button>
-        <button class="ghost" id="agExportBtn">전체 집계 엑셀 출력</button>
+      <div id="agFilterBox" style="margin-top:14px;"></div>
+      <div class="row-flex" style="flex-wrap:wrap; align-items:flex-end; gap:10px; margin-top:12px;">
+        <div><label class="agl">집계 기준 (세로)</label><select id="agRow">${rowOpts}</select></div>
+        <div><label class="agl">나눠서 보기 (가로)</label><select id="agCol">${colOpts}</select></div>
+      </div>
+      <div class="row-flex" style="margin-top:14px; flex-wrap:wrap;">
+        <button class="primary" id="agRunBtn">새로 불러오기</button>
+        <button class="ghost" id="agResetBtn">조건 초기화</button>
+        <button class="ghost" id="agExportBtn">엑셀 출력 (지금 보는 조건 그대로)</button>
       </div>
       <div id="agResult" style="margin-top:18px;"></div>
     </div>`;
 
-  // dateFrom~dateTo 사이의 모든 "YYYY-MM"을 만든다 (해당 월에 재해가 0건이어도 표에 0으로 나오게).
-  function buildMonthRange(dateFrom, dateTo) {
-    const months = [];
-    let [y, m] = dateFrom.split('-').map(Number);
-    const [ey, em] = dateTo.split('-').map(Number);
-    if (!y || !m || !ey || !em) return months;
-    while (y < ey || (y === ey && m <= em)) {
-      months.push(`${y}-${String(m).padStart(2, '0')}`);
-      m++; if (m > 12) { m = 1; y++; }
-    }
-    return months;
+  function mselHtml(id, label, opts, selected) {
+    return `<details class="msel" id="${id}"><summary>${esc(label)}: <span class="sel">${selected.length ? selected.length + '개 선택' : '전체'}</span></summary>
+      <div class="opts">${opts.map(o => `<label><input type="checkbox" data-v="${esc(o.v)}" ${selected.includes(o.v) ? 'checked' : ''} /> ${esc(o.label)} <span class="cnt">${o.n}</span></label>`).join('')}
+      <button class="ghost icon" data-clear="1" style="margin-top:4px;">모두 해제</button></div></details>`;
   }
-
-  async function runAggregate(dateFrom, dateTo) {
-    // 날짜 범위가 걸치는 월 파일만 불러오므로, 기록이 아무리 쌓여도 조회 범위만큼만 읽는다.
-    const loaded = await loadEventsInRangeChecked(dateFrom, dateTo);
-    const inRange = loaded.events;
-    const typeMap = new Map();
-    inRange.forEach(e => {
-      const t = e.accidentType || guessAccidentType(e.content) || '미분류';
-      typeMap.set(t, (typeMap.get(t) || 0) + 1);
-    });
-    const types = Array.from(typeMap.entries()).map(([status, count]) => ({ status, count }))
-      .sort((a, b) => b.count - a.count);
-    const typeList = types.map(t => t.status);
-
-    const workerCounts = WORKER_TYPES.map(w => ({
-      worker: w, count: inRange.filter(e => (e.workerTypes || []).includes(w)).length
-    }));
-
-    const months = buildMonthRange(dateFrom, dateTo);
-    const monthlyMatrix = months.map(month => {
-      const rowEvents = inRange.filter(e => {
-        const d = e.date || (e.accidentAt ? e.accidentAt.slice(0, 10) : '');
-        return d.slice(0, 7) === month;
+  function buildFilters() {
+    const counts = new Map();
+    loaded.events.forEach(e => { const t = aggTypeOf(e); counts.set(t, (counts.get(t) || 0) + 1); });
+    const typeOpts = Array.from(new Set([...ACCIDENT_TYPES, ...counts.keys()]));
+    st.types = st.types.filter(t => typeOpts.includes(t));
+    const wCounts = WORKER_TYPES.map(w => ({ v: w, label: w, n: loaded.events.filter(e => (e.workerTypes || []).includes(w)).length }));
+    byId('agFilterBox').innerHTML = `
+      <div class="row-flex" style="flex-wrap:wrap; align-items:flex-end; gap:10px;">
+        <div><label class="agl">재해 유형</label>${mselHtml('agTypes', '재해 유형', typeOpts.map(t => ({ v: t, label: t, n: counts.get(t) || 0 })), st.types)}</div>
+        <div><label class="agl">노동자 구분</label>${mselHtml('agWorkers', '노동자 구분', wCounts, st.workers)}</div>
+        <div><label class="agl">소속부서 (포함 검색)</label><input id="agDept" placeholder="예: 건조3부" maxlength="50" value="${esc(st.dept)}" /></div>
+        <div><label class="agl">구급차</label><select id="agAmb"><option value="">전체</option><option value="이용">이용</option><option value="미이용">미이용</option><option value="미기재">미기재(미정)</option></select></div>
+      </div>`;
+    byId('agAmb').value = st.amb;
+    const wire = (id, key) => {
+      const box = byId(id);
+      box.addEventListener('change', () => {
+        st[key] = Array.from(box.querySelectorAll('input[data-v]:checked')).map(i => i.dataset.v);
+        box.querySelector('.sel').textContent = st[key].length ? st[key].length + '개 선택' : '전체';
+        draw();
       });
-      const counts = {};
-      typeList.forEach(t => { counts[t] = 0; });
-      rowEvents.forEach(e => {
-        const t = e.accidentType || guessAccidentType(e.content) || '미분류';
-        counts[t] = (counts[t] || 0) + 1;
+      box.querySelector('[data-clear]').addEventListener('click', (ev) => {
+        ev.preventDefault();
+        box.querySelectorAll('input[data-v]').forEach(i => { i.checked = false; });
+        st[key] = []; box.querySelector('.sel').textContent = '전체'; draw();
       });
-      return { month, counts, total: rowEvents.length };
-    });
-
-    return {
-      dateFrom, dateTo, events: inRange, types, typeList, months, monthlyMatrix, workerCounts, failed: loaded.failed, error: loaded.error,
-      total: inRange.length,
-      ambCount: inRange.filter(e => e.ambulance === '이용').length
     };
+    wire('agTypes', 'types'); wire('agWorkers', 'workers');
+    byId('agDept').addEventListener('input', () => { st.dept = aggNorm(byId('agDept').value); draw(); });
+    byId('agAmb').addEventListener('change', () => { st.amb = byId('agAmb').value; draw(); });
   }
 
-  function renderResult(data) {
+  function draw() {
+    const evs = aggFilterEvents(loaded.events, st);
+    const data = aggBuildData(evs, st);
+    lastData = data;
     const max = Math.max(...data.types.map(t => t.count), 1);
-    document.getElementById('agResult').innerHTML = `
-      ${data.failed ? loadFailBanner(data.error) : ''}
-      <div style="font-weight:700; font-size:14.5px; margin-bottom:4px;">${esc(data.dateFrom)} ~ ${esc(data.dateTo)} 집계</div>
+    const R = AGG_DIMS[st.rowKey], C = st.colKey ? AGG_DIMS[st.colKey] : null;
+    byId('agResult').innerHTML = `
+      ${loaded.failed ? loadFailBanner(loaded.error) : ''}
+      <div style="font-weight:700; font-size:14.5px; margin-bottom:4px;">${esc(data.cond)}</div>
       <div class="summary-grid" style="grid-template-columns:repeat(3,1fr);">
         <div class="box"><b>총 재해 건수</b><span>${data.total}건</span></div>
         <div class="box"><b>구급차 이용</b><span>${data.ambCount}건</span></div>
         <div class="box"><b>유형 수</b><span>${data.types.length}종</span></div>
       </div>
-      <div style="font-weight:700; font-size:13.5px; margin-top:20px; margin-bottom:8px;">유형별 요약</div>
+      <div style="font-weight:700; font-size:13.5px; margin-top:20px; margin-bottom:8px;">${esc(R.label)}${C ? ' × ' + esc(C.label) : ''}별 집계표</div>
+      ${pivotHtml(data.pivot)}
+      <div style="font-weight:700; font-size:13.5px; margin-top:26px; margin-bottom:8px; padding-top:14px; border-top:1px solid #edf0f4;">기본 집계 (위 조건 적용)</div>
+      <div style="font-weight:600; font-size:13px; margin-bottom:8px;">유형별 요약</div>
       <div>
-        ${data.types.length === 0 ? '<div class="empty">해당 기간에 등록된 재해가 없습니다.</div>' : data.types.map(t => `
+        ${data.types.length === 0 ? '<div class="empty">해당 조건에 맞는 재해가 없습니다.</div>' : data.types.map(t => `
           <div style="margin-bottom:10px;">
             <div class="row-flex" style="justify-content:space-between; font-size:13px; margin-bottom:3px;">
               <span>${esc(t.status)}</span><span style="font-weight:700;">${t.count}건</span>
             </div>
-            <div style="background:#edf0f4; border-radius:6px; height:10px;">
-              <div style="background:#2f4f8f; border-radius:6px; height:10px; width:${Math.max((t.count / max) * 100, 4)}%;"></div>
-            </div>
+            <div class="agbar"><div style="width:${Math.max((t.count / max) * 100, 4)}%;"></div></div>
           </div>`).join('')}
       </div>
-      <div style="font-weight:700; font-size:13.5px; margin-top:24px; margin-bottom:8px;">노동자 구분별 현황</div>
+      <div style="font-weight:600; font-size:13px; margin-top:20px; margin-bottom:8px;">노동자 구분별 현황</div>
       <div>
         ${data.workerCounts.map(w => `
           <div style="margin-bottom:10px;">
             <div class="row-flex" style="justify-content:space-between; font-size:13px; margin-bottom:3px;">
               <span>${esc(w.worker)}</span><span style="font-weight:700;">${w.count}건</span>
             </div>
-            <div style="background:#edf0f4; border-radius:6px; height:10px;">
-              <div style="background:#5b8a5b; border-radius:6px; height:10px; width:${Math.max((w.count / Math.max(...data.workerCounts.map(x => x.count), 1)) * 100, w.count ? 4 : 0)}%;"></div>
-            </div>
+            <div class="agbar"><div style="background:#5b8a5b; width:${Math.max((w.count / Math.max(...data.workerCounts.map(x => x.count), 1)) * 100, w.count ? 4 : 0)}%;"></div></div>
           </div>`).join('')}
       </div>
       ${data.typeList.length === 0 ? '' : `
-      <div style="font-weight:700; font-size:13.5px; margin-top:24px; margin-bottom:8px;">월별 × 유형별 집계</div>
+      <div style="font-weight:600; font-size:13px; margin-top:20px; margin-bottom:8px;">월별 × 유형별 집계</div>
       <div style="overflow-x:auto;">
-        <table style="min-width:100%;">
-          <tr><th>월</th>${data.typeList.map(t => `<th>${esc(t)}</th>`).join('')}<th>합계</th></tr>
+        <table class="wraptbl" style="min-width:100%;">
+          <tr><th class="nw">월</th>${data.typeList.map(t => `<th>${esc(t)}</th>`).join('')}<th class="nw">합계</th></tr>
           ${data.monthlyMatrix.map(row => `
-            <tr><td>${row.month}</td>${data.typeList.map(t => `<td style="text-align:center;">${row.counts[t] || 0}</td>`).join('')}<td style="text-align:center; font-weight:700;">${row.total}</td></tr>`).join('')}
-          <tr style="font-weight:700; background:#f7f9fc;"><td>합계</td>${data.typeList.map(t => `<td style="text-align:center;">${data.types.find(x => x.status === t)?.count || 0}</td>`).join('')}<td style="text-align:center;">${data.total}</td></tr>
+            <tr><td class="nw">${esc(row.month)}</td>${data.typeList.map(t => `<td style="text-align:center;">${row.counts[t] || 0}</td>`).join('')}<td style="text-align:center; font-weight:700;">${row.total}</td></tr>`).join('')}
+          <tr style="font-weight:700; background:#f7f9fc;"><td class="nw">합계</td>${data.typeList.map(t => `<td style="text-align:center;">${(data.types.find(x => x.status === t) || {}).count || 0}</td>`).join('')}<td style="text-align:center;">${data.total}</td></tr>
         </table>
-      </div>
-      <div style="font-weight:700; font-size:13.5px; margin-top:24px; margin-bottom:8px;">선택한 월 · 유형 · 노동자 구분만 엑셀 다운로드</div>
-      <div class="row-flex" style="flex-wrap:wrap; align-items:flex-end;">
-        <div><label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">월</label>
-          <select id="agFilterMonth">
-            <option value="all">전체 월</option>
-            ${data.months.map(m => `<option value="${m}">${m}</option>`).join('')}
-          </select>
-        </div>
-        <div><label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">재해 유형</label>
-          <select id="agFilterType">
-            <option value="all">전체 유형</option>
-            ${data.typeList.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
-          </select>
-        </div>
-        <div><label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">노동자 구분</label>
-          <select id="agFilterWorker">
-            <option value="all">전체</option>
-            ${WORKER_TYPES.map(w => `<option value="${w}">${w}</option>`).join('')}
-          </select>
-        </div>
-        <button class="ghost" id="agFilterExportBtn">선택 조건 엑셀 다운로드</button>
       </div>`}`;
-
-    document.getElementById('agExportBtn').onclick = async () => {
-      const btn = document.getElementById('agExportBtn');
-      btn.disabled = true; btn.textContent = '⏳ 파일 만드는 중...';
-      const fresh = await runAggregate(data.dateFrom, data.dateTo);
-      if (fresh.failed) { alert('일부 데이터를 불러오지 못해 엑셀을 만들지 않았습니다(불완전한 파일 방지). 잠시 후 다시 시도해주세요.'); btn.disabled = false; btn.textContent = '전체 집계 엑셀 출력'; return; }
-      await exportAggregateExcel(fresh);
-      btn.disabled = false; btn.textContent = '전체 집계 엑셀 출력';
-    };
-
-    const filterBtn = document.getElementById('agFilterExportBtn');
-    if (filterBtn) filterBtn.onclick = async () => {
-      filterBtn.disabled = true; filterBtn.textContent = '⏳ 파일 만드는 중...';
-      const fresh = await runAggregate(data.dateFrom, data.dateTo);
-      if (fresh.failed) { alert('일부 데이터를 불러오지 못해 엑셀을 만들지 않았습니다(불완전한 파일 방지). 잠시 후 다시 시도해주세요.'); filterBtn.disabled = false; filterBtn.textContent = '선택 조건 엑셀 다운로드'; return; }
-      const month = document.getElementById('agFilterMonth').value;
-      const type = document.getElementById('agFilterType').value;
-      const worker = document.getElementById('agFilterWorker').value;
-      const filtered = fresh.events.filter(e => {
-        const d = e.date || (e.accidentAt ? e.accidentAt.slice(0, 10) : '');
-        const t = e.accidentType || guessAccidentType(e.content) || '미분류';
-        return (month === 'all' || d.slice(0, 7) === month)
-          && (type === 'all' || t === type)
-          && (worker === 'all' || (e.workerTypes || []).includes(worker));
-      });
-      const label = `${month === 'all' ? '전체월' : month}_${type === 'all' ? '전체유형' : type}${worker === 'all' ? '' : '_' + worker}`;
-      await exportFilteredExcel(filtered, label);
-      filterBtn.disabled = false; filterBtn.textContent = '선택 조건 엑셀 다운로드';
-    };
+    wireReload(byId('agResult'));
   }
 
-  document.getElementById('agRunBtn').onclick = async () => {
-    const dateFrom = document.getElementById('agFrom').value;
-    const dateTo = document.getElementById('agTo').value;
-    if (!dateFrom || !dateTo) return alert('시작일과 종료일을 선택하세요.');
-    renderResult(await runAggregate(dateFrom, dateTo));
+  async function reload() {
+    const seq = ++reloadSeq;
+    byId('agResult').innerHTML = '<div class="empty">불러오는 중...</div>';
+    const r = await loadEventsInRangeChecked(st.from, st.to);
+    if (seq !== reloadSeq) return;       // 그 사이 기간을 또 바꿨다면 오래된 결과는 버린다
+    loaded = r;
+    buildFilters();
+    draw();
+  }
+  function setRange(from, to) {
+    st.from = from; st.to = to;
+    byId('agFrom').value = from; byId('agTo').value = to;
+    reload();
+  }
+  content.querySelectorAll('[data-range]').forEach(b => b.addEventListener('click', () => {
+    const now = new Date(), y = now.getFullYear(), m = now.getMonth();
+    const first = (yy, mm) => localDateStr(new Date(yy, mm, 1)), last = (yy, mm) => localDateStr(new Date(yy, mm + 1, 0));
+    const k = b.dataset.range;
+    if (k === 'thisMonth') setRange(first(y, m), localDateStr());
+    else if (k === 'lastMonth') setRange(first(y, m - 1), last(y, m - 1));
+    else if (k === 'thisYear') setRange(first(y, 0), localDateStr());
+    else if (k === 'lastYear') setRange(first(y - 1, 0), last(y - 1, 11));
+    else setRange('2000-01-01', localDateStr());
+  }));
+  const onDates = () => {
+    const f = byId('agFrom').value, t = byId('agTo').value;
+    if (!f || !t) return;
+    if (f > t) { alert('시작일이 종료일보다 늦습니다. 날짜를 다시 선택해주세요.'); return; }
+    st.from = f; st.to = t; reload();
+  };
+  byId('agFrom').addEventListener('change', onDates);
+  byId('agTo').addEventListener('change', onDates);
+  byId('agRow').addEventListener('change', () => { st.rowKey = byId('agRow').value; if (st.colKey === st.rowKey) { st.colKey = ''; byId('agCol').value = ''; } draw(); });
+  byId('agCol').addEventListener('change', () => { st.colKey = byId('agCol').value; if (st.colKey === st.rowKey) { st.colKey = ''; byId('agCol').value = ''; alert('세로 기준과 같은 항목으로는 나눌 수 없습니다.'); } draw(); });
+  byId('agRunBtn').onclick = () => { invalidateRead(); reload(); };
+  byId('agResetBtn').onclick = () => {
+    st.types = []; st.workers = []; st.dept = ''; st.amb = ''; st.rowKey = 'type'; st.colKey = '';
+    byId('agRow').value = 'type'; byId('agCol').value = '';
+    buildFilters(); draw();
+  };
+  byId('agExportBtn').onclick = async () => {
+    const btn = byId('agExportBtn');
+    btn.disabled = true; btn.textContent = '⏳ 파일 만드는 중...';
+    try {
+      invalidateRead();                                       // 내보내기 직전에는 항상 최신 데이터로
+      const r = await loadEventsInRangeChecked(st.from, st.to);
+      if (r.failed) { alert('일부 데이터를 불러오지 못해 엑셀을 만들지 않았습니다(불완전한 파일 방지). 잠시 후 다시 시도해주세요.'); return; }
+      await exportAggregateExcel(aggBuildData(aggFilterEvents(r.events, st), st));
+    } finally { btn.disabled = false; btn.textContent = '엑셀 출력 (지금 보는 조건 그대로)'; }
   };
 
-  // 탭을 열자마자 기본 기간(최근 180일)으로 바로 집계를 보여준다.
-  renderResult(await runAggregate(document.getElementById('agFrom').value, document.getElementById('agTo').value));
+  byId('agRow').value = st.rowKey; byId('agCol').value = st.colKey;
+  await reload();
 }
 
 function dotDate(s) { return String(s || '').replace(/-/g, '.'); }
@@ -1810,102 +2047,81 @@ function autoFitColumns(ws, headerRowNumber) {
   });
 }
 
-// 선택한 월/유형 조건에 맞는 재해만 담은 엑셀(시트 1개)을 만들어 바로 다운로드한다.
-async function exportFilteredExcel(events, label) {
-  if (typeof ExcelJS === 'undefined') { alert('엑셀 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해주세요.'); return; }
-  const wb = new ExcelJS.Workbook();
-  const sorted = [...events].sort((a, b) => String(a.accidentAt || a.date || '').localeCompare(String(b.accidentAt || b.date || '')));
-  const ws = wb.addWorksheet('재해 목록');
-  ws.columns = [
-    { header: '재해 일자 및 시간', key: 'at' }, { header: '재해자', key: 'victim' }, { header: '소속부서', key: 'dept' },
-    { header: '노동자 구분', key: 'worker' },
-    { header: '재해장소', key: 'place' }, { header: '재해내용', key: 'content' }, { header: '재해 유형', key: 'type' },
-    { header: '재해자 상태', key: 'status' },
-    { header: '구급차', key: 'amb' }, { header: '병원명', key: 'hospital' },
-    { header: '재해자 조사', key: 'vi' }, { header: '현장 조사', key: 'si' }
-  ];
-  sorted.forEach(e => ws.addRow({
-    at: fmtAccidentAt(e.accidentAt) || e.date || '', victim: e.victimName || e.name || '', dept: e.department || '',
-    worker: (e.workerTypes && e.workerTypes.length) ? e.workerTypes.join(', ') : '',
-    place: e.location || '', content: e.content || '', type: e.accidentType || guessAccidentType(e.content) || '미분류',
-    status: e.status || '', amb: e.ambulance || '', hospital: e.hospital || '',
-    vi: e.victimInvestigation || '', si: e.siteInvestigation || ''
-  }));
-  styleHeaderRow(ws.getRow(1));
-  ws.autoFilter = { from: 'A1', to: { row: 1, column: ws.columns.length } };
-  ws.getColumn('content').alignment = { wrapText: true, vertical: 'top' };
-  autoFitColumns(ws);
-  ws.views = [{ state: 'frozen', ySplit: 1 }];
-
-  const buf = await wb.xlsx.writeBuffer();
-  const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const filename = `${label}_재해목록.xlsx`;
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = filename; document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
+// 지금 화면에서 보고 있는 조건 그대로 엑셀을 만든다 (시트: 선택 집계표 / 유형별 집계 / 월별 유형별 집계 / 재해 상세 목록)
 async function exportAggregateExcel(data) {
   if (typeof ExcelJS === 'undefined') { alert('엑셀 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해주세요.'); return; }
   const wb = new ExcelJS.Workbook();
   const sortedEvents = [...data.events].sort((a, b) => String(a.accidentAt || a.date || '').localeCompare(String(b.accidentAt || b.date || '')));
+  const pv = data.pivot, R = AGG_DIMS[pv.rowKey], C = pv.colKey ? AGG_DIMS[pv.colKey] : null;
 
-  // ---------- 1) 유형별 집계 ----------
+  // ---------- 1) 선택 집계표 (화면에서 고른 세로/가로 기준 그대로, 항목이 많아도 전부)
+  const ws0 = wb.addWorksheet('선택 집계표');
+  ws0.addRow([`${R.label}${C ? ' × ' + C.label : ''}별 집계`]);
+  ws0.addRow([data.cond]);
+  ws0.addRow([]);
+  styleTitleRow(ws0.getRow(1));
+  const h0 = 4;
+  if (!C) {
+    ws0.getRow(h0).values = [R.label, '건수', '비율(%)'];
+    pv.allRows.forEach(r => ws0.addRow([r, pv.rowTot.get(r), pv.total ? Math.round(pv.rowTot.get(r) / pv.total * 1000) / 10 : 0]));
+    ws0.addRow(['합계', pv.total, pv.total ? 100 : 0]).font = { bold: true };
+  } else {
+    ws0.getRow(h0).values = [R.label, ...pv.cols, '합계'];
+    pv.allRows.forEach(r => ws0.addRow([r, ...pv.cols.map(c => pv.cell.get(r + '\u0000' + c) || 0), pv.rowTot.get(r)]));
+    ws0.addRow(['합계', ...pv.cols.map(c => pv.colTot.get(c) || 0), pv.total]).font = { bold: true };
+  }
+  styleHeaderRow(ws0.getRow(h0));
+  autoFitColumns(ws0);
+  ws0.getColumn(1).width = Math.min(ws0.getColumn(1).width, 40);
+  ws0.views = [{ state: 'frozen', ySplit: h0 }];
+
+  // ---------- 2) 유형별 집계 (+ 노동자 구분별)
   const ws1 = wb.addWorksheet('유형별 집계');
   ws1.addRow(['유형별 재해 집계']);
-  ws1.addRow([`${dotDate(data.dateFrom)} ~ ${dotDate(data.dateTo)}`]);
+  ws1.addRow([data.cond]);
   ws1.addRow([]);
   styleTitleRow(ws1.getRow(1));
-  const ws1HeaderRowNum = 4;
-  ws1.getRow(ws1HeaderRowNum).values = ['재해 유형(사고 형태)', '건수', '비율(%)'];
+  const h1 = 4;
+  ws1.getRow(h1).values = ['재해 유형(사고 형태)', '건수', '비율(%)'];
   data.types.forEach(t => ws1.addRow([t.status, t.count, data.total ? Math.round((t.count / data.total) * 1000) / 10 : 0]));
-  styleHeaderRow(ws1.getRow(ws1HeaderRowNum));
-  ws1.autoFilter = { from: { row: ws1HeaderRowNum, column: 1 }, to: { row: ws1HeaderRowNum, column: 3 } };
-
+  styleHeaderRow(ws1.getRow(h1));
   ws1.addRow([]);
-  const ws1WorkerTitleRow = ws1.addRow(['노동자 구분별 집계']);
-  ws1WorkerTitleRow.font = { bold: true, size: 12 };
-  const ws1WorkerHeaderRowNum = ws1.rowCount + 1;
-  ws1.getRow(ws1WorkerHeaderRowNum).values = ['노동자 구분', '건수'];
-  (data.workerCounts || []).forEach(w => ws1.addRow([w.worker, w.count]));
-  styleHeaderRow(ws1.getRow(ws1WorkerHeaderRowNum));
-
+  ws1.addRow(['노동자 구분별 집계']).font = { bold: true, size: 12 };
+  const h1w = ws1.rowCount + 1;
+  ws1.getRow(h1w).values = ['노동자 구분', '건수'];
+  data.workerCounts.forEach(w => ws1.addRow([w.worker, w.count]));
+  styleHeaderRow(ws1.getRow(h1w));
   autoFitColumns(ws1);
-  ws1.views = [{ state: 'frozen', ySplit: ws1HeaderRowNum }];
+  ws1.getColumn(1).width = Math.min(ws1.getColumn(1).width, 40);
+  ws1.views = [{ state: 'frozen', ySplit: h1 }];
 
-  // ---------- 2) 월별×유형별 집계 ----------
+  // ---------- 3) 월별 × 유형별 집계
   const ws2 = wb.addWorksheet('월별 유형별 집계');
   ws2.addRow(['월별 × 유형별 재해 집계']);
-  ws2.addRow([`${dotDate(data.dateFrom)} ~ ${dotDate(data.dateTo)}`]);
+  ws2.addRow([data.cond]);
   ws2.addRow([]);
   styleTitleRow(ws2.getRow(1));
-  const ws2HeaderRowNum = 4;
-  ws2.getRow(ws2HeaderRowNum).values = ['월', ...data.typeList, '합계'];
-  (data.monthlyMatrix || []).forEach(row => {
-    ws2.addRow([row.month, ...data.typeList.map(t => row.counts[t] || 0), row.total]);
-  });
-  const ws2TotalRow = ws2.addRow(['합계', ...data.typeList.map(t => (data.types.find(x => x.status === t) || {}).count || 0), data.total]);
-  ws2TotalRow.font = { bold: true };
-  styleHeaderRow(ws2.getRow(ws2HeaderRowNum));
-  ws2.autoFilter = { from: { row: ws2HeaderRowNum, column: 1 }, to: { row: ws2HeaderRowNum, column: 2 + data.typeList.length } };
+  const h2 = 4;
+  ws2.getRow(h2).values = ['월', ...data.typeList, '합계'];
+  data.monthlyMatrix.forEach(row => ws2.addRow([row.month, ...data.typeList.map(t => row.counts[t] || 0), row.total]));
+  ws2.addRow(['합계', ...data.typeList.map(t => (data.types.find(x => x.status === t) || {}).count || 0), data.total]).font = { bold: true };
+  styleHeaderRow(ws2.getRow(h2));
   autoFitColumns(ws2);
-  ws2.views = [{ state: 'frozen', xSplit: 1, ySplit: ws2HeaderRowNum }];
+  ws2.getColumn(1).width = Math.min(ws2.getColumn(1).width, 40);
+  ws2.views = [{ state: 'frozen', xSplit: 1, ySplit: h2 }];
 
-  // ---------- 3) 재해 상세 목록 ----------
+  // ---------- 4) 재해 상세 목록
   const ws3 = wb.addWorksheet('재해 상세 목록');
   ws3.columns = [
     { header: '재해 일자 및 시간', key: 'at' }, { header: '재해자', key: 'victim' }, { header: '소속부서', key: 'dept' },
-    { header: '노동자 구분', key: 'worker' },
-    { header: '재해장소', key: 'place' }, { header: '재해내용', key: 'content' }, { header: '재해 유형', key: 'type' },
-    { header: '재해자 상태', key: 'status' },
-    { header: '구급차', key: 'amb' }, { header: '병원명', key: 'hospital' },
-    { header: '재해자 조사', key: 'vi' }, { header: '현장 조사', key: 'si' }
+    { header: '노동자 구분', key: 'worker' }, { header: '재해장소', key: 'place' }, { header: '재해내용', key: 'content' },
+    { header: '재해 유형', key: 'type' }, { header: '재해자 상태', key: 'status' }, { header: '구급차', key: 'amb' },
+    { header: '병원명', key: 'hospital' }, { header: '재해자 조사', key: 'vi' }, { header: '현장 조사', key: 'si' }
   ];
   sortedEvents.forEach(e => ws3.addRow({
     at: fmtAccidentAt(e.accidentAt) || e.date || '', victim: e.victimName || e.name || '', dept: e.department || '',
     worker: (e.workerTypes && e.workerTypes.length) ? e.workerTypes.join(', ') : '',
-    place: e.location || '', content: e.content || '', type: e.accidentType || guessAccidentType(e.content) || '미분류',
+    place: e.location || '', content: e.content || '', type: aggTypeOf(e),
     status: e.status || '', amb: e.ambulance || '', hospital: e.hospital || '',
     vi: e.victimInvestigation || '', si: e.siteInvestigation || ''
   }));
@@ -1917,7 +2133,7 @@ async function exportAggregateExcel(data) {
 
   const buf = await wb.xlsx.writeBuffer();
   const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const filename = `${data.dateFrom}_${data.dateTo}_전체집계.xlsx`;
+  const filename = `${data.dateFrom}_${data.dateTo}_유형별집계.xlsx`;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename; document.body.appendChild(a); a.click(); document.body.removeChild(a);
