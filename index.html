@@ -243,7 +243,7 @@ function statusToCode(res) {
   return String(res.status);
 }
 
-async function readJSONStatus(path, opts = {}) {
+async function readJSONStatusRaw(path, opts = {}) {
   const token = getToken();
   if (!token) return { ok: false, missing: false, data: null, error: 'NO_TOKEN' };
   const hit = _readCache.get(path);
@@ -261,6 +261,17 @@ async function readJSONStatus(path, opts = {}) {
   try { data = JSON.parse(await res.text()); } catch (e) { return { ok: false, missing: false, data: null, error: 'PARSE' }; }
   _readCache.set(path, { data, missing: false, at: Date.now() });
   return { ok: true, missing: false, data: cloneJSON(data) };
+}
+
+// 같은 파일을 동시에 두 번 요청하면 한 번만 보내고 결과를 나눠 쓴다 (미리 요청해 둔 것과 나중 요청이 합쳐진다).
+const _inflight = new Map();
+async function readJSONStatus(path, opts = {}) {
+  const key = path + (opts.fresh ? '|fresh' : '');
+  const pending = _inflight.get(key);
+  if (pending) { const r = await pending; return { ...r, data: cloneJSON(r.data) }; }
+  const p = readJSONStatusRaw(path, opts);
+  _inflight.set(key, p);
+  try { return await p; } finally { _inflight.delete(key); }
 }
 
 // 실패와 "원래 없음"을 구분할 필요가 없는 단순 조회용
@@ -372,11 +383,36 @@ async function loadCollectionChecked(coll, monthFilter = null) {
   if (!idxR.ok) return { records: [], failed: true, error: idxR.error };
   let months = Array.from(new Set((Array.isArray(idxR.data) ? idxR.data : []).filter(ym => YM_RE.test(String(ym))))).sort();
   if (monthFilter) months = months.filter(monthFilter);
-  const results = await mapLimit(months, 12, ym => readJSONStatus(coll.monthPath(ym)));
+  const results = await mapLimit(months, 16, ym => readJSONStatus(coll.monthPath(ym)));
   let failed = false, error = null;
   const all = [];
   results.forEach(r => { if (!r.ok) { failed = true; error = error || r.error; } else if (Array.isArray(r.data)) all.push(...r.data); });
   return { records: dedupeById(all), failed, error };
+}
+
+// 목록 화면용 "점진적" 불러오기: 최신 달부터 need건이 모일 때까지만 먼저 불러와 바로 돌려주고(첫 화면을 빨리 띄우기 위해),
+// 나머지 과거 달은 뒤에서 이어서 불러온다(done 으로 완료를 알림).
+// specMonths(이번 달·지난 달)는 색인을 기다리는 동안 미리 요청해 둔다.
+async function loadCollectionProgressive(coll, { need = 20, specMonths = [] } = {}) {
+  specMonths.forEach(ym => { if (YM_RE.test(ym)) readJSONStatus(coll.monthPath(ym)); });
+  const idxR = await readJSONStatus(coll.indexPath);
+  if (!idxR.ok) { const f = { records: [], failed: true, error: idxR.error }; return { ...f, total: 0, loaded: 0, done: Promise.resolve(f) }; }
+  const months = Array.from(new Set((Array.isArray(idxR.data) ? idxR.data : []).filter(ym => YM_RE.test(String(ym))))).sort().reverse();
+  const all = [];
+  let failed = false, error = null;
+  const loadOne = async (ym) => {
+    const r = await readJSONStatus(coll.monthPath(ym));
+    if (!r.ok) { failed = true; error = error || r.error; } else if (Array.isArray(r.data)) all.push(...r.data);
+  };
+  let i = 0;
+  while (i < months.length && dedupeById(all).length < need) {
+    const batch = months.slice(i, i + 3); i += batch.length;
+    await Promise.all(batch.map(loadOne));
+  }
+  const first = { records: dedupeById(all), failed, error };
+  const rest = months.slice(i);
+  const done = rest.length === 0 ? Promise.resolve(first) : mapLimit(rest, 16, loadOne).then(() => ({ records: dedupeById(all), failed, error }));
+  return { ...first, total: months.length, loaded: i, done };
 }
 
 async function addMonthToIndex(coll, ym) {
@@ -951,6 +987,7 @@ function goTab(tab) {
   document.getElementById('pageTitle').textContent = TAB_META[tab][0];
   document.getElementById('pageDesc').textContent = TAB_META[tab][1];
   const content = document.getElementById('content');
+  content.dataset.view = tab;
   content.innerHTML = '<div class="card"><div class="empty">불러오는 중...</div></div>';
   if (tab === 'events') renderEvents(content);
   if (tab === 'stops') renderStops(content);
@@ -963,21 +1000,38 @@ function goTab(tab) {
 // ============================================================
 // 일일재해 목록
 // ============================================================
+const EVENTS_PAGE_SIZE = 20;
+let _evSeq = 0, _evOffset = 0, _eventsComplete = true, _evLatest = [];
+const ymOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+
+// 첫 페이지가 채워지면 바로 화면을 띄우고, 나머지 과거 기록은 뒤에서 이어서 불러온 뒤 자동으로 갱신한다.
+// presetEvents: 방금 저장/삭제한 결과처럼 이미 "전체 목록"을 알고 있을 때는 서버를 다시 읽지 않고 그걸 바로 쓴다.
 async function renderEvents(content, offset = 0, presetEvents = null) {
-  const EVENTS_PAGE_SIZE = 20;
-  if (!presetEvents) content.innerHTML = '<div class="card empty">불러오는 중...</div>';
-  // presetEvents: 방금 이 브라우저에서 직접 쓴 데이터가 있으면 그걸 바로 쓰고,
-  // GitHub의 읽기 캐시(raw.githubusercontent.com)가 갱신될 때까지 기다리지 않는다.
-  let events, loadFailed = false, loadError = null;
-  if (presetEvents) {
-    events = presetEvents;
-  } else {
-    const r = await loadAllEventsChecked();
-    events = r.events; loadFailed = r.failed; loadError = r.error;
+  const seq = ++_evSeq;
+  content.dataset.view = 'events';
+  if (presetEvents) { _eventsComplete = true; drawEvents(content, offset, presetEvents, false, null, null); return; }
+  content.innerHTML = '<div class="card empty">불러오는 중...</div>';
+  const now = new Date();
+  const prog = await loadCollectionProgressive(EVENTS_COLL, { need: offset + EVENTS_PAGE_SIZE, specMonths: [ymOf(now), ymOf(new Date(now.getFullYear(), now.getMonth() - 1, 1))] });
+  if (seq !== _evSeq) return;                       // 그 사이 다른 화면으로 옮겼거나 새로 그렸다면 이 결과는 버린다
+  const partial = prog.loaded < prog.total ? { loaded: prog.loaded, total: prog.total } : null;
+  _eventsComplete = !partial;
+  drawEvents(content, offset, prog.records, prog.failed, prog.error, partial);
+  if (partial) {
+    prog.done.then((fin) => {
+      if (seq !== _evSeq || content.dataset.view !== 'events') return;
+      _eventsComplete = true;
+      drawEvents(content, _evOffset, fin.records, fin.failed, fin.error, null);
+    });
   }
+}
+
+function drawEvents(content, offset, events, loadFailed, loadError, partial) {
   events.sort((a, b) => String(b.accidentAt || b.date || '').localeCompare(String(a.accidentAt || a.date || '')) || String(b.id).localeCompare(String(a.id)));
   const totalPages = Math.max(1, Math.ceil(events.length / EVENTS_PAGE_SIZE));
   offset = Math.min(offset, (totalPages - 1) * EVENTS_PAGE_SIZE);
+  _evOffset = offset;
+  _evLatest = events;
   const curPage = Math.floor(offset / EVENTS_PAGE_SIZE);
   const page = events.slice(offset, offset + EVENTS_PAGE_SIZE);
 
@@ -993,6 +1047,7 @@ async function renderEvents(content, offset = 0, presetEvents = null) {
       <div class="row-flex" style="justify-content:space-between; margin-bottom:14px;">
         <div style="font-weight:700; font-size:15px;">재해 목록</div>
       </div>
+      ${partial ? `<div class="notice">과거 기록을 이어서 불러오는 중입니다 (${partial.loaded}/${partial.total}개월). 아직 일부만 보이며, 끝나면 자동으로 갱신됩니다.</div>` : ''}
       ${loadFailed ? loadFailBanner(loadError) : ''}
       <div id="eventList">${page.length === 0 ? `<div class="empty">${loadFailed ? '불러오지 못해 표시할 수 없습니다.' : '등록된 재해가 없습니다.'}</div>` :
         page.map(ev => `
@@ -1048,18 +1103,22 @@ async function renderEvents(content, offset = 0, presetEvents = null) {
     let res = { ok: true };
     if (target) res = await deleteRecord(EVENTS_COLL, target);
     if (!res.ok) { btn.disabled = false; btn.textContent = '삭제'; return alert('삭제 실패: ' + res.error); }
-    renderEvents(content, offset, events.filter(e => e.id !== id));
+    if (_eventsComplete) renderEvents(content, _evOffset, _evLatest.filter(e => e.id !== id)); else renderEvents(content, _evOffset);
   }));
   const prevBtn = document.getElementById('prevPageBtn');
   const nextBtn = document.getElementById('nextPageBtn');
-  if (prevBtn) prevBtn.onclick = () => renderEvents(content, (curPage - 1) * EVENTS_PAGE_SIZE, events);
-  if (nextBtn) nextBtn.onclick = () => renderEvents(content, (curPage + 1) * EVENTS_PAGE_SIZE, events);
+  if (prevBtn) prevBtn.onclick = () => drawEvents(content, (curPage - 1) * EVENTS_PAGE_SIZE, events, loadFailed, loadError, partial);
+  if (nextBtn) nextBtn.onclick = () => drawEvents(content, (curPage + 1) * EVENTS_PAGE_SIZE, events, loadFailed, loadError, partial);
   content.querySelectorAll('[data-page]').forEach(el => el.addEventListener('click', () =>
-    renderEvents(content, Number(el.dataset.page) * EVENTS_PAGE_SIZE, events)));
+    drawEvents(content, Number(el.dataset.page) * EVENTS_PAGE_SIZE, events, loadFailed, loadError, partial)));
 }
 
 function genId(prefix) {
-  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  // 시각 + 암호학적 난수 12자리(약 62비트). 같은 밀리초에 수천 건을 만들어도 겹치지 않는다.
+  let rnd = '';
+  try { const a = new Uint32Array(3); window.crypto.getRandomValues(a); rnd = Array.from(a, n => n.toString(36).padStart(7, '0')).join('').slice(0, 12); }
+  catch (e) { rnd = Math.random().toString(36).slice(2, 8) + Math.random().toString(36).slice(2, 8); }
+  return prefix + Date.now().toString(36) + rnd;
 }
 
 function hourOptions(selected) {
@@ -1074,7 +1133,7 @@ function fmtAccidentAt(v) {
   return t ? `${d} ${t}` : d;
 }
 
-function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOffset = 0) {
+function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOffset = 0, afterSave = null) {
   if (!requireToken()) return;
   const isEdit = !!existingEvent;
   const ev = existingEvent || {};
@@ -1207,8 +1266,10 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
     if (!res.ok) { saveBtn.disabled = false; saveBtn.textContent = '저장'; return alert('저장 실패: ' + res.error); }
     bg.remove();
     const savedRec = res.record || savedEvent;
-    const nextList = isEdit ? currentEvents.map(e => e.id === savedRec.id ? savedRec : e) : [...currentEvents, savedRec];
-    renderEvents(listEl, isEdit ? returnOffset : 0, nextList);
+    if (afterSave) { afterSave(savedRec); return; }   // 다른 화면(예: 재해별 현황)에서 열었다면 그 화면으로 돌아간다
+    const baseList = _evLatest.length ? _evLatest : currentEvents;   // 수정창을 연 뒤에 목록이 더 채워졌을 수 있으니 항상 지금 화면의 최신 목록 기준
+    const nextList = isEdit ? baseList.map(e => e.id === savedRec.id ? savedRec : e) : [...baseList, savedRec];
+    if (_eventsComplete) renderEvents(listEl, isEdit ? returnOffset : 0, nextList); else renderEvents(listEl, isEdit ? returnOffset : 0);
   };
 }
 
@@ -1254,7 +1315,7 @@ function maskName(name) {
 }
 function nl2br(s) { return esc(s).replace(/\n/g, '<br/>'); }
 
-async function openEventDetail(id, content, anonymize = false, returnOffset = 0) {
+async function openEventDetail(id, content, anonymize = false, returnOffset = 0, opts = {}) {   // opts.onClose / opts.afterSave: 연 화면으로 돌아가기 위한 동작
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
   bg.innerHTML = `<div class="modal wide"><div class="empty">불러오는 중...</div></div>`;
@@ -1297,10 +1358,11 @@ async function openEventDetail(id, content, anonymize = false, returnOffset = 0)
       <button class="ghost" id="e_close" style="flex:1;">닫기</button>
       ${(!anonymize && canManageEvents()) ? '<button class="primary" id="e_edit" style="flex:1;">수정</button>' : ''}
     </div>`;
-  bg.querySelector('#e_close').onclick = () => { bg.remove(); renderEvents(content, returnOffset, events); };
-  bg.querySelector('#e_detail_close_x').onclick = () => { bg.remove(); renderEvents(content, returnOffset, events); };
+  const closeDetail = () => { bg.remove(); if (typeof opts.onClose === 'function') opts.onClose(); else renderEvents(content, returnOffset, events); };
+  bg.querySelector('#e_close').onclick = closeDetail;
+  bg.querySelector('#e_detail_close_x').onclick = closeDetail;
   const editBtn = bg.querySelector('#e_edit');
-  if (editBtn) editBtn.onclick = async () => { const fresh = await getFreshRecord(EVENTS_COLL, ev); bg.remove(); openAddEventModal(content, events, fresh, returnOffset); };
+  if (editBtn) editBtn.onclick = async () => { const fresh = await getFreshRecord(EVENTS_COLL, ev); bg.remove(); openAddEventModal(content, events, fresh, returnOffset, opts.afterSave); };
 }
 
 // ============================================================
@@ -1712,7 +1774,7 @@ async function renderParticipation(content, filters = null) {
   document.getElementById('pSearchBtn').onclick = () => renderParticipation(content, collect());
   document.getElementById('pDept').addEventListener('keydown', e => { if (e.key === 'Enter') renderParticipation(content, collect()); });
   content.querySelectorAll('#pList [data-open]').forEach(el => {
-    el.addEventListener('click', () => openEventDetail(el.dataset.open, content));
+    el.addEventListener('click', () => openEventDetail(el.dataset.open, content, false, 0, { onClose: () => {}, afterSave: () => renderParticipation(content, f) }));
   });
 }
 
@@ -2355,6 +2417,46 @@ async function downloadBackup() {
   return payload.counts;
 }
 
+// 기록 번호(ID)가 겹친 서로 다른 기록을 찾아, 나중 것에 새 번호를 준다. (번호가 겹치면 한 건이 가려지거나, 수정이 엉뚱한 기록에 적용될 수 있다)
+// 내용이 똑같은 중복은 건드리지 않고 건수만 알려준다. 여러 번 눌러도 안전하다(이미 고쳤으면 아무것도 바꾸지 않는다).
+async function repairDuplicateIds(coll) {
+  const idxR = await readJSONStatus(coll.indexPath, { fresh: true });
+  if (!idxR.ok) return { ok: false, error: describeReadError(idxR.error) };
+  const months = Array.from(new Set((Array.isArray(idxR.data) ? idxR.data : []).filter(ym => YM_RE.test(String(ym))))).sort();
+  const files = await mapLimit(months, 8, async (ym) => ({ ym, r: await readJSONStatus(coll.monthPath(ym), { fresh: true }) }));
+  if (files.some(f => !f.r.ok)) return { ok: false, error: '일부 월 파일을 읽지 못해 점검을 중단했습니다. 잠시 후 다시 시도해주세요.' };
+  const keyOf = (r) => coll.dupKey ? coll.dupKey(r) : JSON.stringify(r);
+  const firstKey = new Map();
+  const fixByMonth = new Map();
+  let checked = 0, identical = 0;
+  for (const f of files) for (const rec of (Array.isArray(f.r.data) ? f.r.data : [])) {
+    if (!rec || rec.id === undefined || rec.id === null) continue;
+    checked++;
+    if (!firstKey.has(rec.id)) { firstKey.set(rec.id, keyOf(rec)); continue; }
+    if (firstKey.get(rec.id) === keyOf(rec)) { identical++; continue; }
+    if (!fixByMonth.has(f.ym)) fixByMonth.set(f.ym, new Set());
+    fixByMonth.get(f.ym).add(rec.id + '\u0001' + keyOf(rec));
+  }
+  let fixed = 0; const failed = [];
+  for (const [ym, targets] of fixByMonth) {
+    const res = await mutateJSONFile(coll.monthPath(ym), (list) => {
+      const arr = Array.isArray(list) ? list : [];
+      const newIds = new Map(); let changed = false; fixed = fixed;   // (재시도로 다시 실행돼도 같은 결과가 나오도록 새 번호는 이 호출 안에서 한 번만 만든다)
+      const out = arr.map(rec => {
+        if (!rec) return rec;
+        const k = rec.id + '\u0001' + keyOf(rec);
+        if (!targets.has(k)) return rec;
+        if (!newIds.has(k)) newIds.set(k, genId((String(rec.id).match(/^[A-Za-z]+/) || ['EV'])[0]));
+        changed = true;
+        return { ...rec, id: newIds.get(k) };
+      });
+      return changed ? out : undefined;
+    }, `${coll.label} 번호 중복 수리: ${ym}`, { fallback: [] });
+    if (res.ok) fixed += targets.size; else failed.push(ym);
+  }
+  return { ok: failed.length === 0, checked, fixed, identical, failed, error: failed.length ? `${failed.join(', ')} 저장 실패` : '' };
+}
+
 const updateUsers = (mutator, message) => mutateJSONFile(PATHS.users, mutator, message, { fallback: [] });
 const activeAdminCount = (list) => list.filter(u => u.role === '관리자' && u.status === '사용').length;
 
@@ -2378,6 +2480,12 @@ async function renderUsers(content) {
       <div style="font-size:12.5px; color:#888; margin-bottom:12px;">재해 기록과 작업중지 기록 전체를 JSON 파일 하나로 내려받습니다. 정기적으로(예: 매월) 받아서 별도 보관하시길 권장합니다.</div>
       <button class="ghost" id="backupBtn">전체 백업 파일 내려받기</button>
       <div id="backupMsg" style="font-size:12.5px; margin-top:10px;"></div>
+    </div>
+    <div class="card">
+      <div style="font-weight:700; font-size:15px; margin-bottom:2px;">기록 번호(ID) 점검·수리</div>
+      <div style="font-size:12.5px; color:#888; margin-bottom:12px;">과거 엑셀을 한꺼번에 올릴 때 드물게 기록 번호가 겹칠 수 있었습니다(겹치면 한 건이 목록에서 가려지거나 수정이 엉뚱한 기록에 적용됩니다). 이 버튼은 겹친 번호를 찾아 서로 다른 기록에 새 번호를 줍니다. 내용은 바꾸지 않으며, 여러 번 눌러도 안전합니다.</div>
+      <button class="ghost" id="repairIdsBtn">번호 중복 점검·수리</button>
+      <div id="repairMsg" style="font-size:12.5px; margin-top:10px;"></div>
     </div>
     <div class="card">
       <div style="font-weight:700; font-size:15px; margin-bottom:2px;">재해 기록 저장 구조 업그레이드</div>
@@ -2419,6 +2527,23 @@ async function renderUsers(content) {
     upBtn.disabled = true; upBtn.textContent = '처리 중...';
     try { await upgradeLegacyPasswords(); } catch (e) { alert(e.message); }
     renderUsers(content);
+  };
+
+  byId('repairIdsBtn').onclick = async () => {
+    const btn = byId('repairIdsBtn'), msgEl = byId('repairMsg');
+    btn.disabled = true; btn.textContent = '⏳ 점검 중...'; msgEl.textContent = '';
+    try {
+      const a = await repairDuplicateIds(EVENTS_COLL);
+      const b = a.ok ? await repairDuplicateIds(STOPS_COLL) : { checked: 0, fixed: 0, identical: 0 };
+      if (!a.ok) msgEl.textContent = '점검 중 문제가 생겼습니다: ' + a.error;
+      else if (!b.ok) msgEl.textContent = '작업중지 점검 중 문제가 생겼습니다: ' + b.error;
+      else {
+        const fixed = a.fixed + b.fixed;
+        msgEl.textContent = `점검 완료 (재해 ${a.checked}건, 작업중지 ${b.checked}건 확인). ` + (fixed ? `번호가 겹친 서로 다른 기록 ${fixed}건에 새 번호를 부여했습니다.` : '번호가 겹친 기록이 없습니다.') + (a.identical + b.identical ? ` (내용까지 똑같은 중복 ${a.identical + b.identical}건은 그대로 두었습니다.)` : '');
+        invalidateRead();
+      }
+    } catch (e) { msgEl.textContent = '점검 중 오류가 발생했습니다: ' + e.message; }
+    btn.disabled = false; btn.textContent = '번호 중복 점검·수리';
   };
 
   byId('migrateEventsBtn').onclick = async () => {
