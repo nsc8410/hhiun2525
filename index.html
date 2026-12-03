@@ -61,6 +61,12 @@
   details.msel .opts input { width:auto; }
   details.msel .cnt { color:#888; font-size:11.5px; margin-left:auto; }
   @media (max-width:480px) { .modal.wide table th { width:96px !important; padding-left:8px; padding-right:6px; } .modal.wide table td { padding-left:8px; padding-right:8px; } }
+  .modal.form2 { width:920px; }
+  .modal.form2 .e-grid { display:grid; grid-template-columns:1fr 1fr; gap:0 28px; }
+  .modal.form2 .e-col > :last-child { margin-bottom:0; }
+  .modal.form2 .e-col #e_content { min-height:150px; resize:vertical; }
+  @media (max-width:899px) { .modal.form2 { width:520px; } .modal.form2 .e-grid { display:block; } }
+  @media (min-width:900px) { .modal.form2 { padding:16px 22px; } .modal.form2 h3 { margin-bottom:6px; } .modal.form2 label { margin:7px 0 3px; } .modal.form2 .actions { margin-top:12px; } }
 </style>
 </head>
 <body>
@@ -1164,9 +1170,10 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
   const isCustomType = !!ev.accidentType && !ACCIDENT_TYPES.includes(ev.accidentType);
   const ambDefaultUse = isEdit ? ev.ambulance === '이용' : true;   // 새로 등록할 때는 기본 "이용"
   bg.innerHTML = `
-    <div class="modal wide">
+    <div class="modal wide form2">
       <button class="modal-x" id="e_close_x" title="닫기">✕</button>
       <h3 style="margin-top:0;">${isEdit ? '일일재해 수정' : '일일재해등록'}</h3>
+      <div class="e-grid"><div class="e-col">
       <label>재해 일자 및 시간</label>
       <input id="e_at" type="datetime-local" value="${esc(ev.accidentAt || nowLocal)}" />
       <label>재해자 성명</label>
@@ -1179,8 +1186,6 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
       </div>
       <label>재해장소</label>
       <input id="e_place" placeholder="예: 3공장 도장라인" value="${esc(ev.location || '')}" />
-      <label>재해내용</label>
-      <textarea id="e_content" rows="4" placeholder="재해 발생 경위를 입력하세요.">${esc(ev.content || '')}</textarea>
       <label>재해 유형(사고 형태)</label>
       <select id="e_type">
         ${ACCIDENT_TYPES.map(t => `<option value="${t}" ${(isCustomType ? '미분류' : (ev.accidentType || '')) === t ? 'selected' : ''}>${t}</option>`).join('')}
@@ -1188,6 +1193,9 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
       <input id="e_type_custom" placeholder="재해 유형을 직접 입력하세요." value="${isCustomType ? esc(ev.accidentType) : ''}" style="margin-top:8px; display:${isCustomType ? 'block' : 'none'};" />
       <label>재해자 상태</label>
       <input id="e_status" placeholder="예: 경상(현장조치 후 정상근무)" value="${esc(ev.status || '')}" />
+      </div><div class="e-col">
+      <label>재해내용</label>
+      <textarea id="e_content" rows="5" placeholder="재해 발생 경위를 입력하세요.">${esc(ev.content || '')}</textarea>
       <label>구급차 이용여부</label>
       <div class="row-flex" style="gap:20px; margin:2px 0 12px;">
         <label style="display:flex; align-items:center; gap:6px; margin:0; font-weight:400;"><input type="checkbox" id="e_amb_use" style="width:auto;" ${ambDefaultUse ? 'checked' : ''} /> 이용</label>
@@ -1199,6 +1207,7 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
       <input id="e_victimInv" placeholder="재해자 조사를 진행한 집행간부 성명" value="${esc(ev.victimInvestigation || '')}" />
       <label>현장 조사</label>
       <input id="e_siteInv" placeholder="현장 조사를 진행한 집행간부 성명" value="${esc(ev.siteInvestigation || '')}" />
+      </div></div>
       <div class="actions">
         <button class="ghost" id="e_cancel">취소</button>
         <button class="primary" id="e_save">저장</button>
@@ -1208,6 +1217,19 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
   bg.querySelectorAll('input:not([type=checkbox]):not([type=file])').forEach(i => { if (!(i.maxLength > 0)) i.maxLength = 300; });
   bg.querySelectorAll('textarea').forEach(t => { t.maxLength = 4000; });
 
+  // 한 줄 입력칸에서 Enter를 누르면 다음 칸으로 이동 (마우스로 손 옮기지 않고 계속 입력)
+  (function () {
+    const order = ['#e_at', '#e_victim', '#e_dept', '#e_place', '#e_status', '#e_content', '#e_hospital', '#e_victimInv', '#e_siteInv'];
+    order.forEach((sel, i) => {
+      const el = bg.querySelector(sel); if (!el || el.tagName === 'TEXTAREA') return;
+      el.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        const nxt = bg.querySelector(order[i + 1]);
+        if (nxt) nxt.focus(); else bg.querySelector('#e_save').focus();
+      });
+    });
+  })();
   const ambUse = bg.querySelector('#e_amb_use');
   const ambNo = bg.querySelector('#e_amb_no');
   ambUse.addEventListener('change', () => { if (ambUse.checked) ambNo.checked = false; else ambNo.checked = true; });
