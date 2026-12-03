@@ -186,8 +186,24 @@ async function loadEventsInRangeChecked(dateFrom, dateTo) {
   return { events, failed: r.failed, error: r.error };
 }
 
-function getToken() { return localStorage.getItem('gh_pat') || ''; }
-function setToken(t) { localStorage.setItem('gh_pat', t); }
+let _memToken = '';
+function getToken() { try { return localStorage.getItem('gh_pat') || _memToken || ''; } catch (e) { return _memToken; } }
+function setToken(t) { _memToken = t; try { localStorage.setItem('gh_pat', t); } catch (e) {} }
+
+// 휴대폰에서 통신이 끊기거나 멈추면 fetch가 끝나지 않아 "저장 중..."에서 영원히 멈출 수 있다.
+// GitHub 요청에는 시간제한을 걸어, 초과하면 오류('NET')로 처리해 재시도/안내가 되도록 한다.
+(function () {
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (url, opts) {
+    const u = String(url);
+    if (u.indexOf('https://api.github.com') !== 0 || typeof AbortController === 'undefined') return origFetch(url, opts);
+    const method = String((opts && opts.method) || 'GET').toUpperCase();
+    const ms = method === 'GET' ? 25000 : 45000;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    return origFetch(url, Object.assign({}, opts, { signal: ctl.signal })).finally(() => clearTimeout(timer));
+  };
+})();
 
 function b64EncodeUnicode(str) {
   const bytes = new TextEncoder().encode(str);
@@ -883,7 +899,7 @@ function resetIdle() {
     location.reload();
   }, IDLE_MS);
 }
-['click', 'keydown', 'touchstart'].forEach(evName => document.addEventListener(evName, () => { if (session) resetIdle(); }, { passive: true }));
+['click', 'keydown', 'touchstart', 'touchmove', 'input', 'scroll'].forEach(evName => document.addEventListener(evName, () => { if (session) resetIdle(); }, { passive: true }));
 
 function enterApp() {
   showScreen('appScreen');
@@ -1241,7 +1257,15 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
     const victimInvestigation = bg.querySelector('#e_victimInv').value.trim();
     const siteInvestigation = bg.querySelector('#e_siteInv').value.trim();
     const saveBtn = bg.querySelector('#e_save');
+    let errBox = bg.querySelector('#e_err');
+    if (!errBox) { errBox = document.createElement('div'); errBox.id = 'e_err'; errBox.style.cssText = 'color:#b00020;background:#fdecea;border-radius:8px;padding:8px 10px;margin:8px 0;font-size:13px;display:none;white-space:pre-wrap'; bg.querySelector('.actions').before(errBox); }
+    const showErr = (m) => { errBox.textContent = m; errBox.style.display = 'block'; saveBtn.disabled = false; saveBtn.textContent = '저장'; try { errBox.scrollIntoView({ block: 'center' }); } catch (e) {} alert(m); };
+    errBox.style.display = 'none';
+    if (!session) return showErr('로그인이 만료되었습니다. 입력한 내용은 이 화면에 남아 있지 않을 수 있으니, 새로고침 후 다시 로그인해 등록해주세요.');
+    if (!getToken()) return showErr('이 휴대폰(브라우저)에 토큰이 없습니다. 로그인 화면에서 토큰을 입력한 뒤 다시 시도해주세요.');
+    if (navigator.onLine === false) return showErr('인터넷에 연결되어 있지 않습니다. 연결 후 다시 [저장]을 눌러주세요. (입력한 내용은 유지됩니다)');
     saveBtn.disabled = true; saveBtn.textContent = '저장 중...';
+    try {
     const formEvent = {
       id: isEdit ? ev.id : genId('EV'), accidentAt, date: accidentAt.slice(0, 10),
       victimName, department, workerTypes, location, content: contentText, accidentType, status, ambulance, hospital,
@@ -1263,13 +1287,16 @@ function openAddEventModal(listEl, currentEvents, existingEvent = null, returnOf
     }
     // 화면에 떠 있던(오래됐을 수 있는) 목록으로 파일을 덮어쓰지 않고, 저장 직전에 최신 파일을 다시 읽어 바뀐 항목만 반영한다.
     const res = await saveRecord(EVENTS_COLL, savedEvent, isEdit ? ev : null);
-    if (!res.ok) { saveBtn.disabled = false; saveBtn.textContent = '저장'; return alert('저장 실패: ' + res.error); }
+    if (!res.ok) return showErr('저장 실패: ' + res.error + '\n(입력한 내용은 그대로 남아 있습니다. 잠시 후 [저장]을 다시 눌러주세요.)');
     bg.remove();
     const savedRec = res.record || savedEvent;
     if (afterSave) { afterSave(savedRec); return; }   // 다른 화면(예: 재해별 현황)에서 열었다면 그 화면으로 돌아간다
     const baseList = _evLatest.length ? _evLatest : currentEvents;   // 수정창을 연 뒤에 목록이 더 채워졌을 수 있으니 항상 지금 화면의 최신 목록 기준
     const nextList = isEdit ? baseList.map(e => e.id === savedRec.id ? savedRec : e) : [...baseList, savedRec];
     if (_eventsComplete) renderEvents(listEl, isEdit ? returnOffset : 0, nextList); else renderEvents(listEl, isEdit ? returnOffset : 0);
+    } catch (e) {
+      showErr('저장 중 예상치 못한 오류가 발생했습니다: ' + (e && e.message ? e.message : e) + '\n(입력한 내용은 그대로 남아 있습니다.)');
+    }
   };
 }
 
