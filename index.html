@@ -60,6 +60,7 @@
   details.msel .opts label { display:flex; align-items:center; gap:6px; margin:0; font-weight:400; cursor:pointer; }
   details.msel .opts input { width:auto; }
   details.msel .cnt { color:#888; font-size:11.5px; margin-left:auto; }
+  @media (max-width:480px) { .modal.wide table th { width:96px !important; padding-left:8px; padding-right:6px; } .modal.wide table td { padding-left:8px; padding-right:8px; } }
 </style>
 </head>
 <body>
@@ -1365,20 +1366,23 @@ async function openEventDetail(id, content, anonymize = false, returnOffset = 0,
     ['재해장소', ev.location || ''],
     ['재해 유형', ev.accidentType || guessAccidentType(ev.content) || '미분류'],
     ['재해자 상태', ev.status || ''],
+    ...(anonymize ? [['재해내용', ev.content || '', true]] : []),   // 익명보기: 재해자 상태 바로 아래에 재해내용을 표로 표시
     ['구급차 이용여부', ev.ambulance || ''],
     ['병원명', ev.hospital || ''],
   ];
   bg.querySelector('.modal').innerHTML = `
     <button class="modal-x" id="e_detail_close_x" title="닫기">✕</button>
     <h3 style="margin-top:0;">${esc(displayName || '재해 상세')}${anonymize ? ' <span style="font-size:11px; font-weight:400; color:#888;">(익명보기)</span>' : ''}</h3>
-    <table style="margin-bottom:14px;">
-      ${rows.map(([k, v]) => `<tr><th style="width:120px; background:#f7f9fc; color:#333;">${k}</th><td>${esc(v) || '-'}</td></tr>`).join('')}
+    <table style="margin-bottom:14px; table-layout:fixed;">
+      ${rows.map(([k, v, multi]) => multi
+        ? `<tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">${k}</th><td style="white-space:normal; word-break:break-word; line-height:1.6;">${nl2br(v) || '-'}</td></tr>`
+        : `<tr><th style="width:120px; background:#f7f9fc; color:#333;">${k}</th><td style="white-space:normal; word-break:break-word;">${esc(v) || '-'}</td></tr>`).join('')}
     </table>
-    <table style="margin-bottom:14px;">
+    ${anonymize ? '' : `<table style="margin-bottom:14px; table-layout:fixed;">
       <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">재해내용</th><td style="white-space:normal; word-break:break-word; line-height:1.6;">${nl2br(ev.content) || '-'}</td></tr>
       <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">재해자 조사</th><td style="white-space:normal; word-break:break-word;">${nl2br(ev.victimInvestigation) || '-'}</td></tr>
       <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">현장 조사</th><td style="white-space:normal; word-break:break-word;">${nl2br(ev.siteInvestigation) || '-'}</td></tr>
-    </table>
+    </table>`}
     <div style="font-size:12px; color:#888; margin-top:14px;">등록 ${esc(ev.regName)} (${esc(ev.regId)}) · ${ev.regAt ? new Date(ev.regAt).toLocaleString() : ''}${ev.editedAt ? ` · 수정 ${esc(ev.editedBy)} (${new Date(ev.editedAt).toLocaleString()})` : ''}</div>
     <div class="actions">
       <button class="ghost" id="e_close" style="flex:1;">닫기</button>
