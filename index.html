@@ -1374,12 +1374,11 @@ async function openEventDetail(id, content, anonymize = false, returnOffset = 0,
     <table style="margin-bottom:14px;">
       ${rows.map(([k, v]) => `<tr><th style="width:120px; background:#f7f9fc; color:#333;">${k}</th><td>${esc(v) || '-'}</td></tr>`).join('')}
     </table>
-    <label>재해내용</label>
-    <div class="notice">${nl2br(ev.content) || '-'}</div>
-    <label>재해자 조사</label>
-    <div class="notice">${nl2br(ev.victimInvestigation) || '-'}</div>
-    <label>현장 조사</label>
-    <div class="notice">${nl2br(ev.siteInvestigation) || '-'}</div>
+    <table style="margin-bottom:14px;">
+      <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">재해내용</th><td style="white-space:normal; word-break:break-word; line-height:1.6;">${nl2br(ev.content) || '-'}</td></tr>
+      <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">재해자 조사</th><td style="white-space:normal; word-break:break-word;">${nl2br(ev.victimInvestigation) || '-'}</td></tr>
+      <tr><th style="width:120px; background:#f7f9fc; color:#333; vertical-align:top;">현장 조사</th><td style="white-space:normal; word-break:break-word;">${nl2br(ev.siteInvestigation) || '-'}</td></tr>
+    </table>
     <div style="font-size:12px; color:#888; margin-top:14px;">등록 ${esc(ev.regName)} (${esc(ev.regId)}) · ${ev.regAt ? new Date(ev.regAt).toLocaleString() : ''}${ev.editedAt ? ` · 수정 ${esc(ev.editedBy)} (${new Date(ev.editedAt).toLocaleString()})` : ''}</div>
     <div class="actions">
       <button class="ghost" id="e_close" style="flex:1;">닫기</button>
